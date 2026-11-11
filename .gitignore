@@ -1,0 +1,21 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local run data (machine/setup specific — do not commit)
+captures/
+logs/
+calibration_data/
+settings.local.json
+
+# Arduino build output
+arduino/**/build/
+
+# macOS
+.DS_Store
