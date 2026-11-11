@@ -57,6 +57,14 @@ from me320_sensing.detection import (
     draw_detection_overlay,
 )
 from me320_sensing.models import Decision
+from me320_sensing.serial_link import (
+    SIMULATED_PORT,
+    ArduinoLink,
+    Reply,
+    ReplyKind,
+    StatusState,
+    list_ports,
+)
 from me320_sensing.storage import (
     StorageError,
     append_csv,
@@ -65,7 +73,13 @@ from me320_sensing.storage import (
     settings_from_dict,
     settings_to_dict,
 )
-from me320_sensing.ui_debug import AlgorithmPanel, CameraPanel, LogPanel, ParametersPanel
+from me320_sensing.ui_debug import (
+    AlgorithmPanel,
+    ArduinoPanel,
+    CameraPanel,
+    LogPanel,
+    ParametersPanel,
+)
 from me320_sensing.ui_widgets import SwatchDialog
 
 DECISION_COLORS = {
@@ -83,6 +97,12 @@ GREEN, RED, AMBER, GREY, BLUE = "#2e7d32", "#c62828", "#ef8f00", "#757575", "#15
 class _Signals(QObject):
     done = Signal(object)
     failed = Signal(str)
+
+
+class _LogBridge(QObject):
+    """Lets worker threads log safely: the signal is delivered on the GUI thread."""
+
+    message = Signal(str, str)
 
 
 class _Task(QRunnable):
@@ -118,6 +138,12 @@ class MainWindow(QMainWindow):
         self._reported_error: str | None = None
         self._tasks: set[_Task] = set()
         self.pool = QThreadPool.globalInstance()
+        self._log_bridge = _LogBridge()
+        self._log_bridge.message.connect(self.log)
+        self.link = ArduinoLink(
+            settings.serial, log=lambda m: self._log_bridge.message.emit(m, "INFO")
+        )
+        self._heartbeat_inflight = False
 
         self.setWindowTitle("ME-320 Sensing Lab" + (" — SIMULATED DEMO" if demo_mode else ""))
         self.resize(1280, 820)
@@ -128,6 +154,9 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(33)
+        self.heartbeat = QTimer(self)  # lets both sides notice a dead link
+        self.heartbeat.timeout.connect(self._heartbeat)
+        self.heartbeat.start(5000)
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.detect)
 
         if not demo_mode and BOARD_CALIBRATION_PATH.exists():
@@ -223,6 +252,10 @@ class MainWindow(QMainWindow):
         for w in (self.decision_label, self.height_label, self.color_label, self.reason_label):
             layout.addWidget(w)
         layout.addWidget(self.warning_label)
+        self.lcd_label = QLabel("")
+        self.lcd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lcd_label.setStyleSheet("font-family: Menlo; color: #555;")
+        layout.addWidget(self.lcd_label)
         layout.addStretch()
         layout.addWidget(experimental)
         central = QWidget()
@@ -250,6 +283,21 @@ class MainWindow(QMainWindow):
         self.params_panel.save_requested.connect(self.save_settings)
         self.params_panel.reset_requested.connect(self.reset_settings)
         self.log_panel = LogPanel()
+        self.arduino_panel = ArduinoPanel()
+        self.arduino_panel.connect_requested.connect(self.connect_arduino)
+        self.arduino_panel.disconnect_requested.connect(self.disconnect_arduino)
+        self.arduino_panel.ping_requested.connect(
+            lambda: self._serial(self.link.ping, self._on_reply, "Ping")
+        )
+        self.arduino_panel.lcd_test_requested.connect(
+            lambda: self._serial(self.link.display_test, self._on_reply, "LCD test")
+        )
+        self.arduino_panel.status_requested.connect(
+            lambda st: self._serial(
+                lambda: self.link.send_status(StatusState(st)), self._on_reply, "Status"
+            )
+        )
+        self.arduino_panel.harvest_requested.connect(self.send_harvest_test)
 
         area = Qt.DockWidgetArea
         self.docks = []
@@ -258,6 +306,7 @@ class MainWindow(QMainWindow):
             ("Algorithm", self.algorithm_panel, area.RightDockWidgetArea),
             ("Parameters", self.params_panel, area.RightDockWidgetArea),
             ("Log", self.log_panel, area.BottomDockWidgetArea),
+            ("Arduino", self.arduino_panel, area.RightDockWidgetArea),
         ):
             dock = QDockWidget(title, self)
             dock.setObjectName(title)
@@ -266,6 +315,7 @@ class MainWindow(QMainWindow):
             dock.hide()
             self.docks.append(dock)
         self.tabifyDockWidget(self.docks[1], self.docks[2])
+        self.tabifyDockWidget(self.docks[1], self.docks[4])
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -623,6 +673,14 @@ class MainWindow(QMainWindow):
         h = f"{a.height.height_mm:.1f}±{a.height.uncertainty_mm:.1f}" if a.height else "–"
         self.log(f"{d.decision}: h={h} colour={a.color.color} — {d.reasons[0]} ({timing})")
         self._log_csv(a, total_ms)
+        if self.link.connected:  # report to the LCD; a RESULT never actuates anything
+            h = a.height.height_mm if a.height else None
+            self._serial(
+                lambda: self.link.send_result(h, d.color, d.decision, d.confidence),
+                self._on_reply,
+                "Send result",
+                quiet=True,
+            )
 
     def _log_csv(self, a: SpearAnalysis, total_ms: float) -> None:
         h = a.height
@@ -680,6 +738,79 @@ class MainWindow(QMainWindow):
         self.params_panel.reload(self.settings)
         self.log("Detection/colour/decision settings reset to defaults (not saved).")
 
+    # ---------------------------------------------------------------- arduino
+    def _serial(self, fn, on_done, what: str, quiet: bool = False, on_fail=None) -> None:
+        """Serial work on the pool. Independent of `busy` (the link has its own lock)."""
+        task = _Task(fn)
+        self._tasks.add(task)
+
+        def done(result) -> None:
+            self._tasks.discard(task)
+            on_done(result)
+            self._refresh_link()
+
+        def failed(message: str) -> None:
+            self._tasks.discard(task)
+            self.log(f"{what} failed: {message}", "ERROR")
+            if on_fail:
+                on_fail()
+            if not quiet:
+                QMessageBox.warning(self, f"{what} failed", message)
+            self._refresh_link()
+
+        task.signals.done.connect(done)
+        task.signals.failed.connect(failed)
+        self.pool.start(task)
+
+    def connect_arduino(self, port: str | None) -> None:
+        if not port:
+            return
+        self.arduino_panel.select_port(port)
+        self.settings.serial.port = None if port == SIMULATED_PORT else port
+
+        def done(_result) -> None:
+            self.log(f"Arduino connected on {port}")
+            ready = self.cal is not None and not self.cal.missing_steps
+            state = StatusState.CALIBRATED if ready else StatusState.UNCALIBRATED
+            self._serial(lambda: self.link.send_status(state), self._on_reply, "Status", True)
+
+        self.log(f"Connecting to Arduino on {port} (the Uno resets: ~2 s)…")
+        self._serial(lambda: self.link.open(port), done, "Connect Arduino")
+
+    def disconnect_arduino(self) -> None:
+        self.link.close()
+        self.link.port = None
+        self.log("Arduino disconnected.")
+        self._refresh_link()
+
+    def _on_reply(self, reply: Reply) -> None:
+        level = "INFO" if reply.kind is ReplyKind.ACK else "WARN"
+        self.log(f"Arduino reply: {self.link.last_rx}", level)
+
+    def send_harvest_test(self) -> None:
+        enabled = self.arduino_panel.actuators_enabled.isChecked()
+        self.log("Sending HARVEST test command (explicit operator action).", "WARN")
+        self._serial(lambda: self.link.send_harvest(enabled), self._on_reply, "HARVEST test")
+
+    def _heartbeat(self) -> None:
+        if not self.link.connected or self._heartbeat_inflight:
+            return
+        self._heartbeat_inflight = True
+
+        def clear(*_args) -> None:
+            self._heartbeat_inflight = False
+
+        self._serial(self.link.ping, clear, "Heartbeat", quiet=True, on_fail=clear)
+
+    def _refresh_link(self) -> None:
+        link = self.link
+        self.arduino_panel.show_link(link.lcd, link.last_tx, link.last_rx)
+        if link.connected and link.lcd:
+            self.lcd_label.setText(f"LCD  [{link.lcd[0]:<16}]  [{link.lcd[1]:<16}]")
+        elif not link.connected:
+            self.lcd_label.setText("")
+        self._update_status()
+
     # ---------------------------------------------------------------- status
     def _tick(self) -> None:
         g = self.grabber
@@ -723,7 +854,17 @@ class MainWindow(QMainWindow):
         else:
             name = g.info.name if g.info else "?"
             self._pill(self.camera_pill, f"Camera: {name}", GREEN)
-        self._pill(self.arduino_pill, "Arduino: not connected", GREY)
+        if self.link.connected:
+            sim = self.link.simulated
+            self._pill(
+                self.arduino_pill,
+                "Arduino: SIMULATED" if sim else "Arduino: OK",
+                BLUE if sim else GREEN,
+            )
+        elif self.link.port is not None:
+            self._pill(self.arduino_pill, "Arduino: LOST", RED)
+        else:
+            self._pill(self.arduino_pill, "Arduino: not connected", GREY)
 
         cal = self.cal
         self.ack_button.hide()
@@ -770,6 +911,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- shutdown
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self.timer.stop()
+        self.heartbeat.stop()
+        self.link.close()
         if self.grabber is not None:
             self.grabber.stop()
         self.pool.waitForDone(3000)
@@ -797,4 +940,7 @@ def run_gui(demo_mode: bool = False, camera_index: int | None = None) -> int:
     window = MainWindow(settings, demo_mode)
     window.show()
     window.connect_camera(None if demo_mode else settings.camera.index)
+    port = SIMULATED_PORT if demo_mode else settings.serial.port
+    if port and port in {p.device for p in list_ports()}:
+        window.connect_arduino(port)
     return app.exec()

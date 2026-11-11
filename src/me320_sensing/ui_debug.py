@@ -244,3 +244,111 @@ class LogPanel(QPlainTextEdit):
 
     def log(self, message: str, level: str = "INFO") -> None:
         self.appendPlainText(f"{time.strftime('%H:%M:%S')} {level:5} {message}")
+
+
+class ArduinoPanel(QWidget):
+    """Serial port, LCD preview, test commands and the (disabled) actuator test."""
+
+    connect_requested = Signal(str)
+    disconnect_requested = Signal()
+    ping_requested = Signal()
+    lcd_test_requested = Signal()
+    status_requested = Signal(str)
+    harvest_requested = Signal()
+
+    def __init__(self) -> None:
+        from me320_sensing.serial_link import StatusState
+
+        super().__init__()
+        self.port = QComboBox()
+        self.port.setMinimumWidth(240)
+        refresh = QPushButton("Refresh")
+        refresh.clicked.connect(self.refresh_ports)
+        connect = QPushButton("Connect")
+        connect.clicked.connect(lambda: self.connect_requested.emit(self.port.currentData()))
+        disconnect = QPushButton("Disconnect")
+        disconnect.clicked.connect(self.disconnect_requested)
+        ping = QPushButton("Ping")
+        ping.clicked.connect(self.ping_requested)
+        lcd_test = QPushButton("LCD test")
+        lcd_test.clicked.connect(self.lcd_test_requested)
+        self.status_state = QComboBox()
+        self.status_state.addItems([s.value for s in StatusState])
+        send_status = QPushButton("Send status")
+        send_status.clicked.connect(
+            lambda: self.status_requested.emit(self.status_state.currentText())
+        )
+
+        mono = QFont("Menlo")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        mono.setPointSize(15)
+        self.lcd = QLabel("                \n                ")
+        self.lcd.setFont(mono)
+        self.lcd.setStyleSheet(
+            "background: #2b4a1e; color: #c8f7a0; padding: 8px; border: 3px solid #222;"
+        )
+        self.lcd_note = QLabel("LCD text as echoed by the firmware (serial-only mode shows it too)")
+        self.lcd_note.setStyleSheet("color: #757575;")
+        self.last_tx = QLabel("TX: –")
+        self.last_rx = QLabel("RX: –")
+        for lbl in (self.last_tx, self.last_rx):
+            lbl.setFont(QFont("Menlo"))
+
+        actuators = QGroupBox("Actuators (V1: no hardware configured)")
+        self.actuators_enabled = QCheckBox("Enable actuator test commands")
+        self.actuators_enabled.setChecked(False)  # never persisted: OFF at every start
+        self.harvest = QPushButton("Send HARVEST test command")
+        self.harvest.setEnabled(False)
+        self.actuators_enabled.toggled.connect(self.harvest.setEnabled)
+        self.harvest.clicked.connect(self.harvest_requested)
+        note = QLabel(
+            "Independent of detection results: ELIGIBLE never sends HARVEST. "
+            "V1 firmware refuses HARVEST (ACTUATORS_DISABLED)."
+        )
+        note.setWordWrap(True)
+        box = QVBoxLayout(actuators)
+        for w in (self.actuators_enabled, self.harvest, note):
+            box.addWidget(w)
+
+        row1 = QHBoxLayout()
+        for w in (self.port, refresh, connect, disconnect):
+            row1.addWidget(w)
+        row1.addStretch()
+        row2 = QHBoxLayout()
+        for w in (ping, lcd_test, self.status_state, send_status):
+            row2.addWidget(w)
+        row2.addStretch()
+        layout = QVBoxLayout(self)
+        layout.addLayout(row1)
+        layout.addLayout(row2)
+        layout.addWidget(self.lcd)
+        layout.addWidget(self.lcd_note)
+        layout.addWidget(self.last_tx)
+        layout.addWidget(self.last_rx)
+        layout.addWidget(actuators)
+        layout.addStretch()
+        self.refresh_ports()
+
+    def refresh_ports(self) -> None:
+        from me320_sensing.serial_link import list_ports
+
+        current = self.port.currentData()
+        self.port.clear()
+        for p in list_ports():
+            label = f"{p.device} — {p.description}" + ("  (Arduino?)" if p.likely_arduino else "")
+            self.port.addItem(label, p.device)
+        if current:
+            i = self.port.findData(current)
+            if i >= 0:
+                self.port.setCurrentIndex(i)
+
+    def select_port(self, device: str) -> None:
+        i = self.port.findData(device)
+        if i >= 0:
+            self.port.setCurrentIndex(i)
+
+    def show_link(self, lcd: tuple[str, str] | None, tx: str, rx: str) -> None:
+        if lcd is not None:
+            self.lcd.setText(f"{lcd[0]:<16}\n{lcd[1]:<16}")
+        self.last_tx.setText(f"TX: {tx or '–'}")
+        self.last_rx.setText(f"RX: {rx or '–'}")

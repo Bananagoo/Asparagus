@@ -173,3 +173,53 @@ def test_debug_panels_toggle_and_close_releases_camera():
     assert not w._debug_visible()
     w.close()
     assert not grabber.running
+
+
+def test_arduino_receives_result_and_never_harvest():
+    from me320_sensing.serial_link import SIMULATED_PORT
+
+    w = connected_demo_window()
+    try:
+        w.connect_arduino(SIMULATED_PORT)
+        assert wait(lambda: w.link.connected and "SIMULATED" in w.arduino_pill.text())
+        assert not w.arduino_panel.actuators_enabled.isChecked()  # OFF by default
+        assert not w.arduino_panel.harvest.isEnabled()
+        w.use_demo_calibration()
+        assert wait(lambda: not w.busy)
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: w.link.lcd is not None and "ELIGIBLE" in w.link.lcd[1])
+        assert w.last_analysis.decision.decision is Decision.ELIGIBLE
+        assert w.link.last_tx.startswith("RESULT,")  # ELIGIBLE sent a report, not HARVEST
+        assert wait(lambda: "ELIGIBLE" in w.lcd_label.text())  # label refreshes on GUI thread
+    finally:
+        w.close()
+
+
+def test_harvest_test_button_is_refused_by_firmware():
+    from me320_sensing.serial_link import SIMULATED_PORT
+
+    w = connected_demo_window()
+    try:
+        w.connect_arduino(SIMULATED_PORT)
+        assert wait(lambda: w.link.connected)
+        w.arduino_panel.actuators_enabled.setChecked(True)
+        assert w.arduino_panel.harvest.isEnabled()
+        w.send_harvest_test()
+        assert wait(lambda: w.link.last_rx.endswith("ACTUATORS_DISABLED"))
+    finally:
+        w.close()
+
+
+def test_arduino_unplug_shows_lost():
+    from me320_sensing.serial_link import SIMULATED_PORT
+
+    w = make_window()
+    try:
+        w.connect_arduino(SIMULATED_PORT)
+        assert wait(lambda: w.link.connected)
+        w.link._ser.close()  # writes now fail, like an unplugged cable
+        w._heartbeat()
+        assert wait(lambda: "LOST" in w.arduino_pill.text(), 5.0)
+    finally:
+        w.close()
