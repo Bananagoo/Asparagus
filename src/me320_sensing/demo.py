@@ -64,6 +64,10 @@ class DemoScene:
     noise_sigma: float = 2.0
     glare: float = 0.35  # strength of the specular stripe on the cylinder
     blur_px: int = 0
+    # Board faults for tests: ID painted at each of the 4 marker positions
+    # (None = marker absent), and the printed marker size.
+    marker_ids: tuple[int | None, ...] = (0, 1, 2, 3)
+    marker_size_mm: float = ARUCO_MARKER_SIZE_MM
 
 
 DEMO_SCENES: dict[str, DemoScene] = {
@@ -107,11 +111,13 @@ def _fill_rect(canvas: np.ndarray, x0: float, y0: float, x1: float, y1: float, c
     cv2.rectangle(canvas, p0, (p1[0] - 1, p1[1] - 1), c, thickness=-1)
 
 
-def _paint_board(canvas: np.ndarray) -> None:
+def _paint_board(canvas: np.ndarray, scene: DemoScene) -> None:
     _fill_rect(canvas, 0, 0, SHEET_WIDTH_MM, SHEET_CUT_Y_MM, PAPER)
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-    side = round(ARUCO_MARKER_SIZE_MM * _PX_PER_MM)
-    for marker_id, (x, y) in ARUCO_MARKERS_MM.items():
+    side = round(scene.marker_size_mm * _PX_PER_MM)
+    for marker_id, (x, y) in zip(scene.marker_ids, ARUCO_MARKERS_MM.values(), strict=True):
+        if marker_id is None:
+            continue
         marker = cv2.aruco.generateImageMarker(dictionary, marker_id, side)
         px, py = _canvas_px(x, y)
         canvas[py : py + side, px : px + side] = marker[:, :, None]
@@ -149,7 +155,7 @@ def _render_clean(scene: DemoScene) -> np.ndarray:
     canvas[:] = BACKDROP
     _fill_rect(canvas, _CANVAS_X0, SHEET_CUT_Y_MM, _CANVAS_X0 + _CANVAS_W_MM, 400, TABLE)
     if scene.board:
-        _paint_board(canvas)
+        _paint_board(canvas, scene)
     else:
         _paint_spear(canvas, scene)
     # canvas px -> sheet mm -> camera px

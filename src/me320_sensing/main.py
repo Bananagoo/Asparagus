@@ -25,6 +25,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--export-demo", metavar="DIR", help="write SIMULATED demo frames as PNGs, then exit"
     )
+    parser.add_argument(
+        "--calibrate-image",
+        metavar="FILE",
+        help="check board calibration on a saved photo; writes *_calibration.png overlays",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -81,8 +86,46 @@ def export_demo(directory: str) -> int:
     return 0
 
 
+def calibrate_image(file: str) -> int:
+    """Report board calibration quality for one photo (does not save calibration)."""
+    import cv2
+
+    from me320_sensing.calibration import calibrate_board, draw_calibration_overlay, rectify_board
+    from me320_sensing.camera import CameraError, load_image
+
+    try:
+        image = load_image(file)
+    except CameraError as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    cal = calibrate_board(image)
+    print(f"Image: {cal.image_width}x{cal.image_height}")
+    print(f"Markers found: {sorted(cal.marker_corners_px)}")
+    if cal.reprojection_rms_px is not None:
+        print(
+            f"Reprojection: RMS {cal.reprojection_rms_px:.2f} px "
+            f"(~{cal.reprojection_rms_mm:.2f} mm), worst {cal.reprojection_max_px:.2f} px"
+        )
+        print(f"Scale at spear zone: {cal.px_per_mm_at_spear:.2f} px/mm")
+    for w in cal.warnings:
+        print(f"WARNING: {w}")
+    for p in cal.problems:
+        print(f"PROBLEM: {p}")
+    print("CALIBRATION VALID" if cal.valid else "CALIBRATION INVALID")
+    stem = Path(file).with_suffix("")
+    cv2.imwrite(f"{stem}_calibration.png", draw_calibration_overlay(image, cal))
+    print(f"Overlay: {stem}_calibration.png")
+    view = rectify_board(image, cal)
+    if view is not None:
+        cv2.imwrite(f"{stem}_rectified.png", view)
+        print(f"Rectified board: {stem}_rectified.png")
+    return 0 if cal.valid else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.calibrate_image:
+        return calibrate_image(args.calibrate_image)
     if args.probe_camera:
         return probe_camera(args.camera, save=args.save)
     if args.export_demo:

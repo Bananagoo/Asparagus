@@ -9,7 +9,11 @@ They are design intent, not a measurement of the printed/cut board.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
+# Local, machine-specific run data (git-ignored).
+DATA_DIR = Path("calibration_data")
+BOARD_CALIBRATION_PATH = DATA_DIR / "board_calibration.json"
 # --- Calibration board (authoritative design values, docs/PROJECT_SPEC.md §4) ---
 SHEET_WIDTH_MM = 210.0
 SHEET_HEIGHT_MM = 297.0
@@ -53,6 +57,12 @@ class CalibrationSettings:
     max_reprojection_rms_px: float = 1.5
     max_reprojection_max_px: float = 4.0
     min_marker_side_px: float = 20.0
+    # Black-PLA swatch ROI checks
+    swatch_min_pixels: int = 150
+    swatch_marker_margin_mm: float = 4.0  # keep clear of markers and their white border
+    swatch_max_saturated_fraction: float = 0.02  # glare / clipped highlights
+    swatch_max_lightness: float = 45.0  # Lab L* (0-100); paper is ~90+
+    swatch_max_lightness_std: float = 12.0  # mixed region (swatch + paper edge)
 
 
 @dataclass
