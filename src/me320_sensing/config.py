@@ -66,6 +66,50 @@ class CalibrationSettings:
 
 
 @dataclass
+class DetectionSettings:
+    """Spear segmentation / measurement. EXPERIMENTAL defaults, tuned on simulated
+    frames only: re-tune with real photos of known spears."""
+
+    burst_frames: int = 5  # 3-7: median over a short burst
+    min_valid_frames: int = 3
+    search_x_min_mm: float = 0.0  # expected spear x-range on the board plane (sheet mm)
+    search_x_max_mm: float = 210.0
+    foreground_delta_e: float = 20.0  # Lab colour distance from backdrop => spear pixel
+    glare_close_mm: float = 2.0  # horizontal closing bridges a specular stripe
+    min_width_mm: float = 6.0
+    max_width_mm: float = 16.0
+    min_visible_height_mm: float = 20.0
+    width_warn_tolerance_mm: float = 1.5  # apparent width vs 10 mm => depth warning only
+    max_x_spread_mm: float = 3.0  # spear must not move during the burst
+    # Base junction: searched only within +/- band of the board's 0 mm line.
+    junction_band_mm: float = 2.0
+    junction_min_delta_e: float = 12.0  # colour step / seam strength
+    junction_min_width_dip: float = 0.25  # narrow neck at the joint (fraction)
+    datum_uncertainty_mm: float = 1.0  # added when the 37 mm board line is used instead
+    # Uncertainty model inputs
+    edge_uncertainty_px: float = 0.75
+    camera_distance_mm: float = 250.0  # PLACEHOLDER: measure on the robot
+    depth_variation_mm: float = 2.0  # PLACEHOLDER: spear-vs-board depth variation
+    still_max_motion: float = 2.0  # grey levels; see camera.wait_until_still
+    still_timeout_s: float = 1.0
+
+
+@dataclass
+class ColorSettings:
+    """Black vs non-black, relative to the black-PLA swatch sampled at calibration."""
+
+    # Tightened after a simulated dark-grey PLA (dL* 14.5) passed as BLACK at 15.
+    black_max_delta_l: float = 8.0  # spear L* may exceed swatch L* by at most this
+    black_max_chroma: float = 12.0
+    nonblack_min_delta_l: float = 15.0  # clearly lighter; 8..15 is a deliberate UNKNOWN gap
+    nonblack_min_chroma: float = 20.0  # clearly coloured
+    min_sample_pixels: int = 50
+    glare_keep_percentile: float = 70.0  # drop the brightest 30 % (specular highlights)
+    require_backdrop_reference: bool = True  # no lighting reference => colour UNKNOWN
+    max_lighting_gain: float = 1.5  # backdrop brighter/darker than this => UNKNOWN
+
+
+@dataclass
 class DecisionSettings:
     """Gates applied by decision.decide(). Defaults are conservative V1 guesses."""
 
@@ -87,5 +131,7 @@ class SerialSettings:
 class AppSettings:
     camera: CameraSettings = field(default_factory=CameraSettings)
     calibration: CalibrationSettings = field(default_factory=CalibrationSettings)
+    detection: DetectionSettings = field(default_factory=DetectionSettings)
+    color: ColorSettings = field(default_factory=ColorSettings)
     decision: DecisionSettings = field(default_factory=DecisionSettings)
     serial: SerialSettings = field(default_factory=SerialSettings)

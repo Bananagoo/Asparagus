@@ -49,7 +49,7 @@ PAPER: BGR = (238, 238, 236)
 BACKDROP: BGR = (205, 210, 212)  # light matte backdrop
 TABLE: BGR = (95, 115, 135)
 BLACK_PLA: BGR = (28, 27, 30)
-BASE_SUPPORT: BGR = (150, 150, 150)  # fixed (non-removable) base, aluminium-ish
+CONNECTOR: BGR = (120, 200, 230)  # pale spaghetti visible in a gap at the joint
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,11 @@ class DemoScene:
     noise_sigma: float = 2.0
     glare: float = 0.35  # strength of the specular stripe on the cylinder
     blur_px: int = 0
+    # Fixed base: same 10 mm column below the junction; same colour unless given.
+    base_color: BGR | None = None
+    neck_mm: float = 0.0  # visible connector gap at the joint (0 = flush, invisible)
+    base_offset_mm: float = 0.0  # base column taller than 37 mm by this (joint moves up)
+    empty: bool = False  # backdrop only (lighting reference)
     # Board faults for tests: ID painted at each of the 4 marker positions
     # (None = marker absent), and the printed marker size.
     marker_ids: tuple[int | None, ...] = (0, 1, 2, 3)
@@ -74,14 +79,26 @@ DEMO_SCENES: dict[str, DemoScene] = {
     s.name: s
     for s in (
         DemoScene("board", "Calibration board with black PLA swatch", board=True),
-        DemoScene("dark-healthy-long", "Black, 92.5 mm (expect ELIGIBLE)", height_mm=92.5),
-        DemoScene("black-short", "Black, 77.5 mm (expect REJECT)", height_mm=77.5, x_mm=60.0),
+        DemoScene("backdrop", "Empty backdrop (lighting reference)", empty=True),
+        DemoScene(
+            "dark-healthy-long",
+            "Black, 92.5 mm, visible joint (expect ELIGIBLE)",
+            height_mm=92.5,
+            neck_mm=0.8,
+        ),
+        DemoScene(
+            "black-short",
+            "Black, 77.5 mm, flush joint -> 37 mm datum (expect REJECT)",
+            height_mm=77.5,
+            x_mm=60.0,
+        ),
         DemoScene(
             "nonblack-long",
-            "Green, 92.5 mm (expect REJECT)",
+            "Green, 92.5 mm, visible joint (expect REJECT)",
             height_mm=92.5,
             color=(60, 150, 40),
             x_mm=150.0,
+            neck_mm=0.8,
         ),
         DemoScene(
             "uncertain",
@@ -93,8 +110,19 @@ DEMO_SCENES: dict[str, DemoScene] = {
             glare=0.9,
             blur_px=7,
         ),
-        DemoScene("boundary-80", "Black, exactly 80.0 mm (must not be ELIGIBLE)", height_mm=80.0),
-        DemoScene("boundary-82.5", "Black, 82.5 mm", height_mm=82.5, x_mm=80.0),
+        DemoScene(
+            "boundary-80",
+            "Black, exactly 80.0 mm, visible joint (must not be ELIGIBLE)",
+            height_mm=80.0,
+            neck_mm=0.8,
+        ),
+        DemoScene(
+            "boundary-82.5",
+            "Black, 82.5 mm, visible joint",
+            height_mm=82.5,
+            x_mm=80.0,
+            neck_mm=0.8,
+        ),
     )
 }
 
@@ -134,18 +162,32 @@ def _paint_board(canvas: np.ndarray, scene: DemoScene) -> None:
 def _paint_spear(canvas: np.ndarray, scene: DemoScene) -> None:
     r = SPEAR_DIAMETER_MM / 2
     x0, x1 = scene.x_mm - r, scene.x_mm + r
-    tip_y = spear_height_to_sheet_y(scene.height_mm)
-    # Fixed base support from table to junction, then the removable spear above it.
-    _fill_rect(canvas, x0, SPEAR_ZERO_Y_MM, x1, SHEET_CUT_Y_MM, BASE_SUPPORT)
-    # Shade the cylinder: darker toward the edges, specular stripe left of centre.
-    color = np.array(scene.color, np.float32)
+    joint_y = SPEAR_ZERO_Y_MM - scene.base_offset_mm
+    tip_y = joint_y - scene.height_mm
     left, right = _canvas_px(x0, tip_y)[0], _canvas_px(x1, tip_y)[0]
-    top, bottom = _canvas_px(x0, tip_y)[1], _canvas_px(x0, SPEAR_ZERO_Y_MM)[1]
+    # Shade the cylinder: darker toward the edges, specular stripe left of centre.
     u = (np.arange(left, right) + 0.5 - (left + right) / 2) / ((right - left) / 2)  # -1..1
     shade = 0.75 + 0.25 * np.sqrt(np.clip(1 - u**2, 0, 1))
     glare = scene.glare * np.exp(-(((u + 0.35) / 0.15) ** 2))
-    cols = color[None, :] * shade[:, None] + 255 * glare[:, None]
-    canvas[top:bottom, left:right] = np.clip(cols, 0, 255).astype(np.uint8)[None, :, :]
+
+    def column(color: BGR, y0: float, y1: float) -> None:
+        cols = np.array(color, np.float32)[None, :] * shade[:, None] + 255 * glare[:, None]
+        top, bottom = _canvas_px(x0, y0)[1], _canvas_px(x0, y1)[1]
+        canvas[top:bottom, left:right] = np.clip(cols, 0, 255).astype(np.uint8)[None, :, :]
+
+    column(scene.base_color or scene.color, joint_y, SHEET_CUT_Y_MM)  # fixed base
+    column(scene.color, tip_y, joint_y)  # removable spear
+    if scene.neck_mm > 0:  # gap at the joint: backdrop either side of a thin connector
+        g = scene.neck_mm / 2
+        _fill_rect(canvas, x0, joint_y - g, x1, joint_y + g, BACKDROP)
+        _fill_rect(
+            canvas,
+            scene.x_mm - 1,
+            joint_y - g,
+            scene.x_mm + 1,
+            joint_y + g,
+            CONNECTOR,
+        )
 
 
 @lru_cache(maxsize=16)
@@ -156,7 +198,7 @@ def _render_clean(scene: DemoScene) -> np.ndarray:
     _fill_rect(canvas, _CANVAS_X0, SHEET_CUT_Y_MM, _CANVAS_X0 + _CANVAS_W_MM, 400, TABLE)
     if scene.board:
         _paint_board(canvas, scene)
-    else:
+    elif not scene.empty:
         _paint_spear(canvas, scene)
     # canvas px -> sheet mm -> camera px
     canvas_to_mm = np.array(
@@ -194,3 +236,26 @@ def sheet_mm_to_sim_px(points_mm: np.ndarray) -> np.ndarray:
     """Ground truth: project sheet-mm points (N, 2) into simulated camera pixels."""
     pts = np.asarray(points_mm, np.float64).reshape(-1, 1, 2)
     return cv2.perspectiveTransform(pts, SIM_HOMOGRAPHY).reshape(-1, 2)
+
+
+def demo_calibration():
+    """A complete SIMULATED calibration: board, swatch ROI and backdrop reference,
+    produced by the same code paths the operator uses on real frames."""
+    from dataclasses import replace
+
+    from me320_sensing.calibration import calibrate_board, select_swatch, with_swatch
+    from me320_sensing.detection import capture_backdrop_reference
+
+    board = render("board")
+    cal = calibrate_board(board, camera_name="SIMULATED", simulated=True)
+    x0, y0, x1, y1 = SIM_SWATCH_MM
+    (u0, v0), (u1, v1) = sheet_mm_to_sim_px([[x0 + 3, y0 + 3], [x1 - 3, y1 - 3]])
+    swatch, problems = select_swatch(
+        cal, board, (round(u0), round(v0), round(u1 - u0), round(v1 - v0))
+    )
+    if swatch is None:
+        raise RuntimeError(f"demo swatch rejected: {problems}")
+    ref, problems = capture_backdrop_reference([render("backdrop", i) for i in range(3)], cal)
+    if ref is None:
+        raise RuntimeError(f"demo backdrop reference rejected: {problems}")
+    return replace(with_swatch(cal, swatch), backdrop_reference=ref)

@@ -26,6 +26,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--export-demo", metavar="DIR", help="write SIMULATED demo frames as PNGs, then exit"
     )
     parser.add_argument(
+        "--analyze-demo",
+        nargs="?",
+        const="",
+        metavar="DIR",
+        help="run detection on all SIMULATED scenes; optionally save overlays to DIR",
+    )
+    parser.add_argument(
         "--calibrate-image",
         metavar="FILE",
         help="check board calibration on a saved photo; writes *_calibration.png overlays",
@@ -122,8 +129,39 @@ def calibrate_image(file: str) -> int:
     return 0 if cal.valid else 2
 
 
+def analyze_demo(directory: str) -> int:
+    import cv2
+
+    from me320_sensing.demo import DEMO_SCENES, demo_calibration, render
+    from me320_sensing.detection import analyze_burst, draw_detection_overlay
+
+    cal = demo_calibration()
+    out = Path(directory) if directory else None
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+    print("SIMULATED frames - shows the pipeline works, NOT real-world accuracy\n")
+    print(f"{'scene':18} {'true':>6} {'measured':>15} {'base':>15} {'colour':>9} {'decision':>9}")
+    for name, scene in DEMO_SCENES.items():
+        if scene.board or scene.empty:
+            continue
+        frames = [render(scene, i) for i in range(5)]
+        a = analyze_burst(frames, cal)
+        h = a.height
+        measured = f"{h.height_mm:.1f} ± {h.uncertainty_mm:.1f}" if h else "--"
+        print(
+            f"{name:18} {scene.height_mm:6.1f} {measured:>15} {a.base_source or '--':>15} "
+            f"{a.color.color:>9} {a.decision.decision:>9}   "
+            f"({a.timings_ms.get('total', 0):.0f} ms)  {a.decision.reasons[0]}"
+        )
+        if out:
+            cv2.imwrite(str(out / f"detect_{name}.png"), draw_detection_overlay(frames[-1], a, cal))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.analyze_demo is not None:
+        return analyze_demo(args.analyze_demo)
     if args.calibrate_image:
         return calibrate_image(args.calibrate_image)
     if args.probe_camera:

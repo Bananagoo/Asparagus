@@ -184,6 +184,9 @@ class BoardCalibration:
     px_per_mm_at_spear: float | None = None
     paper_stats: PatchStats | None = None
     swatch: SwatchSample | None = None
+    # Empty-backdrop brightness captured after removing the board; detections compare
+    # against it to notice and compensate lighting/exposure changes.
+    backdrop_reference: PatchStats | None = None
     lens_intrinsics: None = None  # reserved: V1 has no intrinsic calibration
     limitations: tuple[str, ...] = LIMITATIONS
 
@@ -196,6 +199,18 @@ class BoardCalibration:
     @property
     def ready_for_detection(self) -> bool:
         return self.valid and self.swatch is not None
+
+    @property
+    def missing_steps(self) -> list[str]:
+        """Operator steps still needed before colour can be classified."""
+        steps = []
+        if not self.valid:
+            steps.append("calibrate the board")
+        if self.swatch is None:
+            steps.append("select the black PLA swatch")
+        if self.backdrop_reference is None:
+            steps.append("remove the board and capture the backdrop reference")
+        return steps
 
     def compatibility_problems(
         self, width: int, height: int, camera_index: int | None
@@ -242,6 +257,9 @@ class BoardCalibration:
             "px_per_mm_at_spear": self.px_per_mm_at_spear,
             "paper_stats": None if self.paper_stats is None else self.paper_stats.to_dict(),
             "swatch": swatch,
+            "backdrop_reference": None
+            if self.backdrop_reference is None
+            else self.backdrop_reference.to_dict(),
             "lens_intrinsics": None,
             "board": {
                 "aruco_dictionary": "DICT_4X4_50",
@@ -281,6 +299,7 @@ class BoardCalibration:
                 stats=PatchStats.from_dict(sw["stats"]),
             )
         paper = d.get("paper_stats")
+        backdrop = d.get("backdrop_reference")
         return cls(
             valid=valid,
             problems=tuple(problems),
@@ -300,6 +319,7 @@ class BoardCalibration:
             px_per_mm_at_spear=d.get("px_per_mm_at_spear"),
             paper_stats=None if paper is None else PatchStats.from_dict(paper),
             swatch=swatch,
+            backdrop_reference=None if backdrop is None else PatchStats.from_dict(backdrop),
         )
 
 

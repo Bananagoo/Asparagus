@@ -1,4 +1,6 @@
-"""Colour statistics for the black-PLA reference swatch (spear classification: later).
+"""Colour statistics and EXPERIMENTAL black / non-black classification.
+
+The spear is compared with the black-PLA swatch sampled at calibration time.
 
 Lab is used because L* separates lightness (affected by exposure and glare) from
 the a*/b* colour axes, and OpenCV's 8-bit Lab is rescaled here to standard units:
@@ -12,6 +14,9 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+from me320_sensing.config import ColorSettings
+from me320_sensing.models import ColorClass, ColorEstimate
 
 
 @dataclass(frozen=True)
@@ -65,3 +70,64 @@ def patch_stats(bgr_pixels: np.ndarray) -> PatchStats:
         saturated_fraction=float(np.mean(px.max(axis=1) >= 250)),
         dark_clipped_fraction=float(np.mean(px.max(axis=1) <= 5)),
     )
+
+
+def spear_color_stats(bgr_pixels: np.ndarray, settings: ColorSettings) -> PatchStats | None:
+    """Stats of interior stem pixels after dropping specular highlights and clipped
+    pixels (the brightest tail). None if too few pixels remain."""
+    px = np.asarray(bgr_pixels, np.uint8).reshape(-1, 3)
+    px = px[px.max(axis=1) < 250]
+    if len(px) < settings.min_sample_pixels:
+        return None
+    lightness = lab_pixels(px)[:, 0]
+    px = px[lightness <= np.percentile(lightness, settings.glare_keep_percentile)]
+    if len(px) < settings.min_sample_pixels:
+        return None
+    return patch_stats(px)
+
+
+def classify_frame(
+    spear: PatchStats | None, swatch: PatchStats | None, settings: ColorSettings
+) -> tuple[ColorClass, float, str]:
+    """Classify one frame's stem sample. Returns (class, confidence 0..1, reason).
+
+    Between the BLACK and NON_BLACK limits there is a deliberate gap -> UNKNOWN.
+    """
+    if swatch is None:
+        return ColorClass.UNKNOWN, 0.0, "no black-PLA swatch in calibration"
+    if spear is None:
+        return ColorClass.UNKNOWN, 0.0, "too few clean stem pixels"
+    s = settings
+    d_l = spear.lab_median[0] - swatch.lab_median[0]
+    chroma = spear.chroma_median
+    if d_l <= s.black_max_delta_l and chroma <= s.black_max_chroma:
+        margin = min(
+            (s.black_max_delta_l - d_l) / s.black_max_delta_l,
+            (s.black_max_chroma - chroma) / s.black_max_chroma,
+        )
+        return ColorClass.BLACK, 0.6 + 0.4 * min(margin, 1.0), f"dL* {d_l:+.1f}, C* {chroma:.1f}"
+    if d_l >= s.nonblack_min_delta_l or chroma >= s.nonblack_min_chroma:
+        margin = max(
+            (d_l - s.nonblack_min_delta_l) / s.nonblack_min_delta_l,
+            (chroma - s.nonblack_min_chroma) / s.nonblack_min_chroma,
+        )
+        conf = 0.6 + 0.4 * min(margin, 1.0)
+        return ColorClass.NON_BLACK, conf, f"dL* {d_l:+.1f}, C* {chroma:.1f}"
+    return ColorClass.UNKNOWN, 0.0, f"between limits (dL* {d_l:+.1f}, C* {chroma:.1f})"
+
+
+def classify_burst(
+    per_frame: list[tuple[ColorClass, float, str]],
+) -> ColorEstimate:
+    """Majority vote; needs >= 2/3 agreement, otherwise UNKNOWN."""
+    if not per_frame:
+        return ColorEstimate(ColorClass.UNKNOWN, 0.0, ("no frames",))
+    labels = [c for c, _, _ in per_frame]
+    best = max(set(labels), key=labels.count)
+    agreement = labels.count(best) / len(labels)
+    if best is ColorClass.UNKNOWN or agreement < 2 / 3:
+        reasons = sorted({r for _, _, r in per_frame})
+        return ColorEstimate(ColorClass.UNKNOWN, 0.0, tuple(reasons[:3]))
+    conf = float(np.median([p for c, p, _ in per_frame if c is best])) * agreement
+    warnings = () if agreement == 1 else (f"colour agreement {agreement:.0%} across frames",)
+    return ColorEstimate(best, conf, warnings)
