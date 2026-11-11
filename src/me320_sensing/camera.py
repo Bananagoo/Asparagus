@@ -42,6 +42,9 @@ class CameraInfo:
     open_seconds: float = 0.0
     warnings: tuple[str, ...] = ()
     simulated: bool = False
+    # Driver-reported values only. AVFoundation often ignores or does not report
+    # exposure/white-balance for UVC webcams; V1 never claims to have locked them.
+    controls: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -99,6 +102,15 @@ class OpenCVCamera:
         if (w, h) != (s.width, s.height):
             warnings.append(f"requested {s.width}x{s.height}, camera delivers {w}x{h}")
         name = f"camera {s.index} ({'AVFoundation' if use_avf else 'auto backend'})"
+        controls = tuple(
+            (label, float(cap.get(prop)))
+            for label, prop in (
+                ("auto_exposure", cv2.CAP_PROP_AUTO_EXPOSURE),
+                ("exposure", cv2.CAP_PROP_EXPOSURE),
+                ("gain", cv2.CAP_PROP_GAIN),
+                ("auto_white_balance", cv2.CAP_PROP_AUTO_WB),
+            )
+        )
         return CameraInfo(
             name=name,
             width=w,
@@ -106,6 +118,7 @@ class OpenCVCamera:
             fps_reported=float(cap.get(cv2.CAP_PROP_FPS) or 0.0),
             open_seconds=time.monotonic() - t0,
             warnings=tuple(warnings),
+            controls=controls,
         )
 
     def read(self) -> np.ndarray | None:
@@ -140,6 +153,10 @@ class GeneratedSource:
         self._simulated = simulated
         self._i = 0
         self._next_t = 0.0
+
+    @property
+    def name(self) -> str:
+        return self._name
 
     def set_generator(self, make_frame: Callable[[int], np.ndarray], name: str) -> None:
         """Switch scene/image while running (e.g. demo scene picker)."""

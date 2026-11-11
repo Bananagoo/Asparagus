@@ -1,4 +1,4 @@
-"""Command-line entrypoint: `uv run me320-sensing [--demo | --probe-camera | --export-demo DIR]`."""
+"""Command-line entrypoint: `uv run me320-sensing [--demo]` opens the GUI; other flags are tools."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ from me320_sensing.config import CameraSettings
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="me320-sensing", description="ME-320 Sensing Lab")
     parser.add_argument("--demo", action="store_true", help="run with SIMULATED synthetic frames")
-    parser.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    parser.add_argument(
+        "--camera", type=int, default=None, help="camera index (default: saved setting, else 0)"
+    )
     parser.add_argument(
         "--probe-camera",
         action="store_true",
@@ -165,12 +167,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.calibrate_image:
         return calibrate_image(args.calibrate_image)
     if args.probe_camera:
-        return probe_camera(args.camera, save=args.save)
+        return probe_camera(args.camera or 0, save=args.save)
     if args.export_demo:
         return export_demo(args.export_demo)
-    # The GUI is wired in a later chunk.
-    print("ME-320 Sensing Lab: GUI not implemented yet.")
-    return 0
+    from me320_sensing.ui import run_gui
+
+    return run_gui(demo_mode=args.demo, camera_index=args.camera)
 
 
 if __name__ == "__main__":

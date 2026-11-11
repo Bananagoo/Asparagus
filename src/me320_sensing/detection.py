@@ -244,6 +244,22 @@ def _find_junction(
     return None, "no clear joint in band"
 
 
+def foreground(
+    view: np.ndarray, valid: np.ndarray, geo: ViewGeometry, s: DetectionSettings
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """(Lab image, colour distance from backdrop, raw spear mask) or None if no pixels."""
+    lab = lab_pixels(view.reshape(-1, 3)).reshape(view.shape)
+    rows = int(BACKDROP_STRIP_MM * geo.px_per_mm)
+    bg_px = lab[:rows][valid[:rows]]
+    if len(bg_px) < 100:
+        bg_px = lab[valid]
+    if len(bg_px) == 0:
+        return None
+    dist = np.linalg.norm(lab - np.median(bg_px, axis=0), axis=2)
+    dist[~valid] = 0.0
+    return lab, dist, (dist > s.foreground_delta_e).astype(np.uint8)
+
+
 def measure_frame(
     view: np.ndarray,
     valid: np.ndarray,
@@ -253,21 +269,16 @@ def measure_frame(
     backdrop_ref_luma: float | None = None,
 ) -> FrameMeasurement:
     ppm = geo.px_per_mm
-    lab = lab_pixels(view.reshape(-1, 3)).reshape(view.shape)
-    bg_bgr = backdrop_strip_pixels(view, valid, geo)
-    bg_px = lab[: int(BACKDROP_STRIP_MM * ppm)][valid[: int(BACKDROP_STRIP_MM * ppm)]]
-    if len(bg_px) < 100:
-        bg_px = lab[valid]
-    if len(bg_px) == 0:
+    seg = foreground(view, valid, geo, s)
+    if seg is None:
         return FrameMeasurement(False, "search region is outside the camera image")
+    lab, dist, fg = seg
     # Lighting gain vs the reference backdrop; applied to stem pixels before colour.
     gain = None
+    bg_bgr = backdrop_strip_pixels(view, valid, geo)
     if backdrop_ref_luma is not None and len(bg_bgr) >= 100:
         luma_now = float(np.mean(np.median(bg_bgr, axis=0)))
         gain = backdrop_ref_luma / luma_now if luma_now > 0 else None
-    dist = np.linalg.norm(lab - np.median(bg_px, axis=0), axis=2)
-    dist[~valid] = 0.0
-    fg = (dist > s.foreground_delta_e).astype(np.uint8)
 
     kx = max(int(round(s.glare_close_mm * ppm)), 1) | 1
     ky = max(int(round(1.5 * ppm)), 1) | 1
@@ -346,6 +357,9 @@ class SpearAnalysis:
     timings_ms: dict[str, float] = field(default_factory=dict)
     geometry: ViewGeometry | None = None
     notes: tuple[str, ...] = (EXPERIMENTAL_NOTE,)
+    # Last frame of the burst, as the algorithm saw it (for the debug panels).
+    debug_view: np.ndarray | None = None  # rectified BGR
+    debug_mask: np.ndarray | None = None  # raw spear-pixel mask (0/1)
 
 
 def _classify_color(
@@ -374,10 +388,10 @@ def _classify_color(
     return ColorEstimate(estimate.color, estimate.confidence, estimate.warnings + warnings)
 
 
-def _unknown(reason: str, frames=(), timings=None) -> SpearAnalysis:
+def _unknown(reason: str, frames=(), timings=None, **debug) -> SpearAnalysis:
     color = ColorEstimate(ColorClass.UNKNOWN, 0.0)
     decision = DecisionResult(Decision.UNKNOWN, (reason,))
-    return SpearAnalysis(decision, None, color, tuple(frames), timings_ms=timings or {})
+    return SpearAnalysis(decision, None, color, tuple(frames), timings_ms=timings or {}, **debug)
 
 
 def analyze_burst(
@@ -409,6 +423,12 @@ def analyze_burst(
         measurements.append(measure_frame(view, valid, geo, ds, cs, ref_luma))
     timings = {"measure_total": (time.perf_counter() - t_start) * 1000}
     timings["per_frame"] = timings["measure_total"] / len(frames)
+    seg = foreground(view, valid, geo, ds)
+    debug = {
+        "geometry": geo,
+        "debug_view": view,
+        "debug_mask": None if seg is None else seg[2],
+    }
 
     good = [m for m in measurements if m.found]
     warnings: list[str] = []
@@ -418,6 +438,7 @@ def analyze_burst(
             f"spear found in only {len(good)}/{len(frames)} frames: {'; '.join(reasons)}",
             measurements,
             timings,
+            **debug,
         )
     if len(good) < len(frames):
         warnings.append(f"spear missed in {len(frames) - len(good)}/{len(frames)} frames")
@@ -426,7 +447,7 @@ def analyze_burst(
     xs = [m.x_mm for m in good]
     if max(xs) - min(xs) > ds.max_x_spread_mm:
         return _unknown(
-            "spear moved during the burst (wait until stationary)", measurements, timings
+            "spear moved during the burst (wait until stationary)", measurements, timings, **debug
         )
 
     # Base: the joint if it is found consistently, otherwise the 37 mm board datum.
@@ -491,7 +512,7 @@ def analyze_burst(
         x_mm=float(np.median(xs)),
         uncertainty_terms=terms,
         timings_ms=timings,
-        geometry=geo,
+        **debug,
     )
 
 

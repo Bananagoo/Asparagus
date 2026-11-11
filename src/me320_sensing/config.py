@@ -14,6 +14,9 @@ from pathlib import Path
 # Local, machine-specific run data (git-ignored).
 DATA_DIR = Path("calibration_data")
 BOARD_CALIBRATION_PATH = DATA_DIR / "board_calibration.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+LOG_DIR = Path("logs")
+CAPTURE_DIR = Path("captures")
 # --- Calibration board (authoritative design values, docs/PROJECT_SPEC.md §4) ---
 SHEET_WIDTH_MM = 210.0
 SHEET_HEIGHT_MM = 297.0
