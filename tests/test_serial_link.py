@@ -222,3 +222,126 @@ def test_failed_open_leaves_no_port():
     with pytest.raises(LinkError):
         link.open("fake")
     assert link.port is None
+
+
+# ------------------------------------------------ LEDs and servos (added 2026-11-26)
+
+
+def actuator_link(logs=None):
+    serial_obj = SimulatedSerial(actuators_enabled=True)
+    link = link_with(serial_obj, logs)
+    link.open("fake")
+    return link, serial_obj.firmware
+
+
+def test_set_leds():
+    link, firmware = actuator_link()
+    reply = link.set_leds("G", "R")
+    assert (reply.kind, reply.detail) == (ReplyKind.ACK, "OK")
+    assert link.last_tx == "LEDS,1,G,R"
+    assert firmware.leds == ("G", "R")
+    with pytest.raises(ValueError):
+        link.set_leds("GREEN", "R")
+
+
+def test_servo_is_refused_until_enabled():
+    link, firmware = actuator_link()
+    with pytest.raises(LinkError, match="ACTUATORS_DISABLED"):
+        link.move_servo("SWING", 98, ms_per_deg=4)
+    assert firmware.moves == []
+
+
+def test_enable_puts_servos_at_rest_then_moves_wait_for_done():
+    logs = []
+    link, firmware = actuator_link(logs)
+    assert link.enable_actuators(True).detail == "OK"
+    assert firmware.servo == {"SWING": 0, "GRIP": 10}
+    done = link.move_servo("SWING", 98, ms_per_deg=4)
+    assert done.detail == "servo:SWING,98,DONE"
+    assert link.last_tx == "SERVO,2,SWING,98,4"
+    assert firmware.moves == [("SWING", 98, 4)]
+    link.move_servo("GRIP", 172, ms_per_deg=3)
+    assert firmware.servo == {"SWING": 98, "GRIP": 172}
+    link.enable_actuators(False)
+    assert firmware.servo == {"SWING": None, "GRIP": None}
+
+
+@pytest.mark.parametrize(
+    ("name", "angle", "rate"),
+    [("SWING", 181, 4), ("SWING", -1, 4), ("GRIP", 9, 3), ("ARM", 90, 3), ("SWING", 90, 100)],
+)
+def test_bad_servo_requests_are_rejected_before_sending(name, angle, rate):
+    link, firmware = actuator_link()
+    link.enable_actuators(True)
+    with pytest.raises(ValueError):
+        link.move_servo(name, angle, ms_per_deg=rate)
+    assert firmware.moves == []
+
+
+class NeverFinishes(SimulatedSerial):
+    """A servo that accepts the move but never reports DONE (stalled or unplugged)."""
+
+    def write(self, data: bytes) -> int:
+        n = super().write(data)
+        self._rx = type(self._rx)(line for line in self._rx if ",DONE" not in line)
+        return n
+
+
+def test_move_that_never_finishes_times_out():
+    link = link_with(NeverFinishes(actuators_enabled=True))
+    link.open("fake")
+    link.enable_actuators(True)
+    with pytest.raises(LinkError, match="did not finish"):
+        link.move_servo("SWING", 98, ms_per_deg=1, settle_timeout_s=0.2)
+
+
+class StopsMidMove(SimulatedSerial):
+    """Reports STOPPED instead of DONE, as the firmware does after a STOP."""
+
+    def write(self, data: bytes) -> int:
+        n = super().write(data)
+        self._rx = type(self._rx)(line.replace("98,DONE", "40,STOPPED") for line in self._rx)
+        return n
+
+
+def test_a_stopped_move_is_reported_as_an_error():
+    link = link_with(StopsMidMove(actuators_enabled=True))
+    link.open("fake")
+    link.enable_actuators(True)
+    with pytest.raises(LinkError, match="stopped at 40"):
+        link.move_servo("SWING", 98, ms_per_deg=4)
+
+
+def test_stop_is_sent_even_while_a_move_holds_the_link():
+    link, _firmware = actuator_link()
+    link.enable_actuators(True)
+    with link._lock:  # a move in progress on another thread
+        link.stop()
+    assert link.last_tx.startswith("STOP,")
+    assert link.stop().detail == "OK"  # and normally, with its acknowledgement
+
+
+def test_simulated_port_has_servos_available():
+    link = ArduinoLink(FAST)
+    link.open(SIMULATED_PORT)
+    link.enable_actuators(True)
+    assert link.move_servo("GRIP", 172, ms_per_deg=3).detail.endswith("DONE")
+
+
+def test_no_request_can_slip_in_before_the_handshake_finishes(monkeypatch):
+    """Found 2026-11-26: ENABLE sent in the pause between the Uno's boot READY and
+    HELLO was accepted, then silently undone by HELLO, so the first pick was refused."""
+    import time
+
+    link = link_with(SimulatedSerial(actuators_enabled=True))
+    lock_free_during_pause = []
+
+    def spy_sleep(_seconds):
+        free = link._lock.acquire(blocking=False)
+        if free:
+            link._lock.release()
+        lock_free_during_pause.append(free)
+
+    monkeypatch.setattr(time, "sleep", spy_sleep)
+    link.open("fake")
+    assert lock_free_during_pause and not any(lock_free_during_pause)

@@ -168,3 +168,121 @@ def _mutations(rng: random.Random, n: int) -> list[bytes]:
 def test_fuzzed_input_matches_python_mirror(host_binary):
     data = b"".join(_mutations(random.Random(320), 3000))
     assert run_firmware(host_binary, data) == run_python(data)
+
+
+# ------------------------------------------------ LEDs and servos (added 2026-11-26)
+
+ACTUATOR_CORPUS = [
+    b"HELLO,1\n",
+    b"LEDS,1,G,R\n",
+    b"LEDS,2,OFF,OFF\n",
+    b"LEDS,3,B,G\n",
+    b"LEDS,4,X,G\n",
+    b"LEDS,5,G\n",
+    b"LEDS,6,g,r\n",
+    b"LEDS,7,G,R,B\n",
+    b"SERVO,8,SWING,98,4\n",  # not enabled yet
+    b"ENABLE,9,1\n",
+    b"ENABLE,10,2\n",
+    b"ENABLE,11\n",
+    b"SERVO,12,SWING,98,4\n",
+    b"SERVO,13,GRIP,172,3\n",
+    b"SERVO,13,GRIP,172,3\n",  # duplicate: not applied twice
+    b"SERVO,14,SWING,180,0\n",
+    b"SERVO,15,SWING,181,4\n",
+    b"SERVO,16,GRIP,9,3\n",  # gripper's open limit is 10
+    b"SERVO,17,GRIP,10,3\n",
+    b"SERVO,18,ARM,90,3\n",
+    b"SERVO,19,SWING,90\n",
+    b"SERVO,20,SWING,90,100\n",
+    b"SERVO,21,SWING,9o,4\n",
+    b"SERVO,22,SWING,0090,4\n",
+    b"SERVO,23,SWING,0,99\n",
+    b"STOP,24\n",
+    b"STOP,25,now\n",
+    b"ENABLE,26,0\n",
+    b"SERVO,27,SWING,98,4\n",  # disabled again
+    b"ENABLE,28,1\nHELLO,1\nSERVO,1,SWING,98,4\n",  # a new session disables the servos
+]
+
+
+@pytest.mark.parametrize("actuators", [False, True])
+def test_actuator_corpus_matches_python_mirror(host_binary, actuators):
+    data = b"".join(ACTUATOR_CORPUS)
+    assert run_firmware(host_binary, data, actuators) == run_python(data, actuators)
+
+
+def _replies(lines):
+    return [o for o in lines if o.startswith(("ACK", "ERROR"))]
+
+
+def test_leds_are_set_without_enabling_anything(host_binary):
+    out = run_firmware(host_binary, b"HELLO,1\nLEDS,1,G,R\nLEDS,2,X,R\n")
+    assert out[-3:] == ["INFO,leds:G,R", "ACK,1,OK", "ERROR,2,BAD_FIELD"]
+
+
+def test_servos_are_refused_until_enabled(host_binary):
+    out = run_firmware(host_binary, b"HELLO,1\nSERVO,1,SWING,98,4\n", actuators=True)
+    assert _replies(out) == ["ERROR,1,ACTUATORS_DISABLED"]
+    assert not any("servo:" in o for o in out)
+
+
+def test_enable_then_move_reports_moving_then_done(host_binary):
+    out = run_firmware(host_binary, b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,98,4\n", actuators=True)
+    assert out[-5:] == [
+        "INFO,actuators:ON",
+        "ACK,1,OK",
+        "INFO,servo:SWING,98,MOVING",
+        "ACK,2,OK",
+        "INFO,servo:SWING,98,DONE",
+    ]
+
+
+def test_firmware_built_without_actuators_cannot_be_enabled(host_binary):
+    out = run_firmware(host_binary, b"HELLO,1\nENABLE,1,1\nSERVO,2,GRIP,172,3\n", actuators=False)
+    assert _replies(out) == ["ERROR,1,ACTUATORS_DISABLED", "ERROR,2,ACTUATORS_DISABLED"]
+
+
+def test_angles_outside_the_tested_range_are_rejected(host_binary):
+    data = b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,181,4\nSERVO,3,GRIP,9,3\nSERVO,4,GRIP,10,3\n"
+    assert _replies(run_firmware(host_binary, data, actuators=True)) == [
+        "ACK,1,OK",
+        "ERROR,2,BAD_FIELD",
+        "ERROR,3,BAD_FIELD",
+        "ACK,4,OK",
+    ]
+
+
+def test_a_new_session_disables_the_servos(host_binary):
+    data = b"HELLO,1\nENABLE,1,1\nHELLO,1\nSERVO,1,SWING,98,4\n"
+    assert _replies(run_firmware(host_binary, data, actuators=True))[-1] == (
+        "ERROR,1,ACTUATORS_DISABLED"
+    )
+
+
+def test_result_still_never_moves_anything_when_enabled(host_binary):
+    data = b"HELLO,1\nENABLE,1,1\nRESULT,2,95.0,BLACK,ELIGIBLE,0.99\n"
+    out = run_firmware(host_binary, data, actuators=True)
+    assert not any("servo:" in o for o in out)
+
+
+def test_fuzzed_actuator_input_matches_python_mirror(host_binary):
+    rng = random.Random(321)
+    alphabet = b"LEDSERVOENABLESTOPSWINGGRIPRGBOFF0123456789, \r\x00\xff-"
+    seeds = [line.rstrip(b"\n") for line in ACTUATOR_CORPUS if b"\n" not in line.rstrip(b"\n")]
+    lines = []
+    for _ in range(3000):
+        s = bytearray(rng.choice(seeds))
+        for _ in range(rng.randint(0, 3)):
+            pos = rng.randrange(len(s) + 1)
+            op = rng.randrange(3)
+            if op == 0:
+                s.insert(pos, rng.choice(alphabet))
+            elif op == 1 and s:
+                del s[min(pos, len(s) - 1)]
+            elif s:
+                s[min(pos, len(s) - 1)] = rng.choice(alphabet)
+        lines.append(bytes(s) + b"\n")
+    data = b"".join(lines)
+    for actuators in (False, True):
+        assert run_firmware(host_binary, data, actuators) == run_python(data, actuators)

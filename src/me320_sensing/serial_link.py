@@ -41,6 +41,17 @@ class Command(StrEnum):
     STATUS = "STATUS"
     RESULT = "RESULT"
     HARVEST = "HARVEST"
+    LEDS = "LEDS"
+    ENABLE = "ENABLE"
+    SERVO = "SERVO"
+    STOP = "STOP"
+
+
+LED_COLORS = ("OFF", "R", "G", "B")
+SERVO_NAMES = ("SWING", "GRIP")
+SERVO_MAX_DEG = 180
+GRIP_MIN_DEG = 10  # gripper fully open; the firmware rejects anything lower
+SERVO_MAX_MS_PER_DEG = 99
 
 
 class StatusState(StrEnum):
@@ -146,6 +157,46 @@ def pack_harvest(seq: int) -> bytes:
     return _line(Command.HARVEST, seq)
 
 
+def pack_leds(seq: int, top: str, bottom: str) -> bytes:
+    """Top LED shows the height verdict, bottom LED the colour verdict."""
+    _check_seq(seq)
+    for color in (top, bottom):
+        if color not in LED_COLORS:
+            raise ValueError(f"LED colour must be one of {LED_COLORS}, got {color!r}")
+    return _line(Command.LEDS, seq, top, bottom)
+
+
+def pack_enable(seq: int, on: bool) -> bytes:
+    _check_seq(seq)
+    return _line(Command.ENABLE, seq, 1 if on else 0)
+
+
+def _check_servo(name: str, angle: int, ms_per_deg: int) -> None:
+    if name not in SERVO_NAMES:
+        raise ValueError(f"servo must be one of {SERVO_NAMES}, got {name!r}")
+    low = GRIP_MIN_DEG if name == "GRIP" else 0
+    if isinstance(angle, bool) or not isinstance(angle, int) or not low <= angle <= SERVO_MAX_DEG:
+        raise ValueError(f"{name} angle must be a whole number {low}..{SERVO_MAX_DEG}: {angle!r}")
+    if (
+        isinstance(ms_per_deg, bool)
+        or not isinstance(ms_per_deg, int)
+        or not 0 <= ms_per_deg <= SERVO_MAX_MS_PER_DEG
+    ):
+        raise ValueError(f"ms_per_deg must be 0..{SERVO_MAX_MS_PER_DEG}, got {ms_per_deg!r}")
+
+
+def pack_servo(seq: int, name: str, angle: int, ms_per_deg: int) -> bytes:
+    """Move one servo to `angle` degrees, one degree every `ms_per_deg` ms (0 = jump)."""
+    _check_seq(seq)
+    _check_servo(name, angle, ms_per_deg)
+    return _line(Command.SERVO, seq, name, angle, ms_per_deg)
+
+
+def pack_stop(seq: int) -> bytes:
+    _check_seq(seq)
+    return _line(Command.STOP, seq)
+
+
 # ---------------------------------------------------------------- parsing
 
 
@@ -199,7 +250,13 @@ def parse_command(line: bytes | str) -> ParsedCommand:
         cmd = Command(fields[0])
     except ValueError as exc:
         raise ProtocolError(f"unknown command {fields[0]!r}") from exc
-    expected = {Command.STATUS: 3, Command.RESULT: 6}.get(cmd, 2)
+    expected = {
+        Command.STATUS: 3,
+        Command.ENABLE: 3,
+        Command.LEDS: 4,
+        Command.SERVO: 5,
+        Command.RESULT: 6,
+    }.get(cmd, 2)
     if len(fields) != expected:
         raise ProtocolError(f"{cmd} expects {expected} fields, got {len(fields)}")
     if cmd is Command.HELLO:
@@ -212,6 +269,17 @@ def parse_command(line: bytes | str) -> ParsedCommand:
         raise ProtocolError(f"bad status {args[0]!r}")
     if cmd is Command.RESULT:
         _validate_result_fields(*args)
+    if cmd is Command.LEDS and not all(a in LED_COLORS for a in args):
+        raise ProtocolError(f"bad LED colours {args!r}")
+    if cmd is Command.ENABLE and args[0] not in ("0", "1"):
+        raise ProtocolError(f"bad enable flag {args[0]!r}")
+    if cmd is Command.SERVO:
+        try:
+            if not (args[1].isdigit() and args[2].isdigit()):
+                raise ValueError("angle and rate must be digits")
+            _check_servo(args[0], int(args[1]), int(args[2]))
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
     return ParsedCommand(cmd, seq, args)
 
 
@@ -279,7 +347,7 @@ def _open_serial(port: str, baud: int):
     if port == SIMULATED_PORT:
         from me320_sensing.arduino_sim import SimulatedSerial
 
-        return SimulatedSerial()
+        return SimulatedSerial(actuators_enabled=True)  # like the real firmware build
     import serial
 
     return serial.Serial(port, baud, timeout=0.05, write_timeout=1.0)
@@ -302,6 +370,7 @@ class ArduinoLink:
         self._opener = opener
         self._lock = threading.Lock()
         self._ser = None
+        self._handshaken = False
         self.port: str | None = None
         self.seq = 0
         self.lcd: tuple[str, str] | None = None  # last display text echoed by firmware
@@ -310,7 +379,8 @@ class ArduinoLink:
 
     @property
     def connected(self) -> bool:
-        return self._ser is not None
+        """True once the port is open AND the HELLO handshake has completed."""
+        return self._ser is not None and self._handshaken
 
     @property
     def simulated(self) -> bool:
@@ -327,14 +397,19 @@ class ArduinoLink:
                 f"Could not open {port}: {exc}. Is another app (Arduino IDE Serial "
                 "Monitor, another sensing window) using it?"
             ) from exc
-        with self._lock:
-            self._ser, self.port, self.seq = ser, port, 0
         try:
-            # The Uno reboots when the port opens: wait for its spontaneous READY.
-            if self._wait(lambda r: r.kind is ReplyKind.READY, self.settings.ready_timeout_s):
-                self._log(f"Arduino booted on {port}")
-            time.sleep(0.05)
+            # One lock for the whole handshake: a request from another thread must not
+            # be sent before HELLO, which resets the session (and disables the servos).
             with self._lock:
+                self._ser, self.port, self.seq = ser, port, 0
+                self._handshaken = False
+                # The Uno reboots when the port opens: wait for its spontaneous READY.
+                booted = self._wait(
+                    lambda r: r.kind is ReplyKind.READY, self.settings.ready_timeout_s, locked=True
+                )
+                if booted:
+                    self._log(f"Arduino booted on {port}")
+                time.sleep(0.05)
                 self._write(pack_hello())
                 reply = self._wait(lambda r: r.kind is ReplyKind.READY, 2.0, locked=True)
             if reply is None:
@@ -344,6 +419,7 @@ class ArduinoLink:
                 )
             if reply.detail != str(PROTOCOL_VERSION):
                 raise LinkError(f"Firmware protocol {reply.detail}, laptop {PROTOCOL_VERSION}")
+            self._handshaken = True
         except Exception:
             self.close()
             self.port = None  # never connected: "not connected", not "lost"
@@ -412,23 +488,86 @@ class ArduinoLink:
     def request(self, build) -> Reply:
         """Send build(seq); return the matching ACK or ERROR reply."""
         with self._lock:
-            if self._ser is None:
-                raise LinkError("Arduino not connected")
-            seq = next_seq(self.seq)
-            self.seq = seq
-            packet = build(seq)
-            for attempt in (1, 2):
-                self._write(packet)
-                reply = self._wait(
-                    lambda r: r.kind in (ReplyKind.ACK, ReplyKind.ERROR) and r.seq in (seq, 0),
-                    self.settings.ack_timeout_s,
-                    locked=True,
-                )
-                if reply is not None:
-                    return reply
-                if attempt == 1:
-                    self._log(f"no reply to seq {seq}, retransmitting")
-            raise LinkError(f"No ACK for seq {seq} after retransmit")
+            return self._request_locked(build)
+
+    def _request_locked(self, build) -> Reply:
+        if self._ser is None:
+            raise LinkError("Arduino not connected")
+        seq = next_seq(self.seq)
+        self.seq = seq
+        packet = build(seq)
+        for attempt in (1, 2):
+            self._write(packet)
+            reply = self._wait(
+                lambda r: r.kind in (ReplyKind.ACK, ReplyKind.ERROR) and r.seq in (seq, 0),
+                self.settings.ack_timeout_s,
+                locked=True,
+            )
+            if reply is not None:
+                return reply
+            if attempt == 1:
+                self._log(f"no reply to seq {seq}, retransmitting")
+        raise LinkError(f"No ACK for seq {seq} after retransmit")
+
+    # -- LEDs and servos -----------------------------------------------------
+    def set_leds(self, top: str, bottom: str) -> Reply:
+        return self.request(lambda s: pack_leds(s, top, bottom))
+
+    def enable_actuators(self, on: bool) -> Reply:
+        """Power the servos at rest (swing 0, gripper open), or let them go limp."""
+        reply = self.request(lambda s: pack_enable(s, on))
+        if reply.kind is ReplyKind.ERROR:
+            raise LinkError(f"Arduino refused ENABLE: {reply.detail}")
+        return reply
+
+    def move_servo(
+        self, name: str, angle: int, ms_per_deg: int, settle_timeout_s: float = 1.5
+    ) -> Reply:
+        """Move one servo and return once the firmware reports it has arrived.
+
+        Raises LinkError if the move is refused, stopped, or does not finish in the
+        time the motion should take plus `settle_timeout_s`.
+        """
+        _check_servo(name, angle, ms_per_deg)
+        prefix = f"servo:{name},"
+        with self._lock:
+            reply = self._request_locked(lambda s: pack_servo(s, name, angle, ms_per_deg))
+            if reply.kind is ReplyKind.ERROR:
+                raise LinkError(f"Arduino refused SERVO {name} {angle}: {reply.detail}")
+            done = self._wait(
+                lambda r: (
+                    r.kind is ReplyKind.INFO
+                    and r.detail.startswith(prefix)
+                    and r.detail.endswith((",DONE", ",STOPPED"))
+                ),
+                SERVO_MAX_DEG * ms_per_deg / 1000 + settle_timeout_s,
+                locked=True,
+            )
+        if done is None:
+            raise LinkError(f"{name} move to {angle} did not finish (no DONE from the Arduino)")
+        if done.detail.endswith(",STOPPED"):
+            raise LinkError(
+                f"{name} stopped at {done.detail.split(',')[1]} before reaching {angle}"
+            )
+        return done
+
+    def stop(self) -> Reply | None:
+        """Halt every servo where it is.
+
+        If a move on another thread holds the link, the STOP is written straight
+        away without waiting for its acknowledgement (returns None); that move then
+        ends with a "stopped" error.
+        """
+        if self._lock.acquire(blocking=False):
+            try:
+                return self._request_locked(pack_stop)
+            finally:
+                self._lock.release()
+        if self._ser is None:
+            raise LinkError("Arduino not connected")
+        self.seq = next_seq(self.seq)
+        self._write(pack_stop(self.seq))
+        return None
 
     def ping(self) -> Reply:
         return self.request(pack_ping)

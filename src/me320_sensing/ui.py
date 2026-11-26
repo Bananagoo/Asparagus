@@ -1,9 +1,10 @@
 """ME-320 Sensing Lab main window.
 
-Layout: a minimal *run view* (what an operator needs on test day) plus dockable
-*debug panels* (View > Debug panels, Ctrl+D) showing the live feed and every
-intermediate result of the algorithm. Camera reading runs on the FrameGrabber
-thread; calibration/detection work runs on a QThreadPool so the UI never blocks.
+Layout: the live camera on the left; on the right the last result above three tabs
+(Calibration, Testing, Run). Dockable *advanced panels* (View menu, Ctrl+D) show every
+intermediate result of the algorithm, the parameters, the Arduino port and the log.
+Camera reading runs on the FrameGrabber thread; calibration/detection work runs on a
+QThreadPool so the UI never blocks.
 """
 
 from __future__ import annotations
@@ -22,13 +23,19 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDockWidget,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -42,9 +49,9 @@ from me320_sensing.camera import (
     OpenCVCamera,
     image_source,
     load_image,
+    motion_score,
 )
 from me320_sensing.config import (
-    BOARD_CALIBRATION_PATH,
     CAPTURE_DIR,
     LOG_DIR,
     SETTINGS_PATH,
@@ -56,7 +63,9 @@ from me320_sensing.detection import (
     capture_backdrop_reference,
     draw_detection_overlay,
 )
+from me320_sensing.harvest import alignment, run_pick, verdict
 from me320_sensing.models import Decision
+from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
     SIMULATED_PORT,
     ArduinoLink,
@@ -80,15 +89,39 @@ from me320_sensing.ui_debug import (
     LogPanel,
     ParametersPanel,
 )
-from me320_sensing.ui_widgets import SwatchDialog
+from me320_sensing.ui_widgets import ImageView, SwatchDialog
 
 DECISION_COLORS = {
     Decision.ELIGIBLE: "#2e7d32",
     Decision.REJECT: "#c62828",
     Decision.UNKNOWN: "#ef8f00",
 }
+RUN_COLUMNS = ["#", "Run time", "Height", "Colour", "Outcome", "Pick"]
 PILL = "padding: 4px 10px; border-radius: 10px; color: white; background: {};"
 GREEN, RED, AMBER, GREY, BLUE = "#2e7d32", "#c62828", "#ef8f00", "#757575", "#1565c0"
+MUTED = "#8a8a8a"  # secondary text, readable on light and dark themes
+# Arm test buttons: (servo, row title, ((HarvestSettings field holding the angle, text), ...))
+JOG_MOVES = (
+    (
+        "SWING",
+        "Swing",
+        (
+            ("swing_rest_deg", "Rest"),
+            ("swing_spear_deg", "At spear"),
+            ("swing_release_deg", "Release"),
+        ),
+    ),
+    ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
+)
+
+
+def _paint(button: QPushButton, color: str, font_px: int) -> None:
+    """A solid coloured button that still greys out when disabled."""
+    button.setStyleSheet(
+        f"QPushButton {{ font-size: {font_px}px; font-weight: 700; color: white; "
+        f"background: {color}; border-radius: 8px; padding: 6px 14px; }}"
+        "QPushButton:disabled { background: #9e9e9e; color: #e0e0e0; }"
+    )
 
 
 # ------------------------------------------------------------ background work
@@ -135,6 +168,9 @@ class MainWindow(QMainWindow):
         self.last_frames: list[np.ndarray] = []
         self.last_analysis: SpearAnalysis | None = None
         self.busy = False
+        self.picking = False  # a pick sequence is moving the arm
+        self._pick_allowed = True  # False for a Testing-tab detection
+        self.run: RunSession | None = None  # the current (or last) timed run
         self._reported_error: str | None = None
         self._tasks: set[_Task] = set()
         self.pool = QThreadPool.globalInstance()
@@ -157,120 +193,295 @@ class MainWindow(QMainWindow):
         self.heartbeat = QTimer(self)  # lets both sides notice a dead link
         self.heartbeat.timeout.connect(self._heartbeat)
         self.heartbeat.start(5000)
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.detect)
+        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._space_pressed)
 
-        if not demo_mode and BOARD_CALIBRATION_PATH.exists():
-            self.load_calibration(BOARD_CALIBRATION_PATH, quiet=True)
+        # A calibration is never loaded from an earlier session: the camera, lighting
+        # and board placement change, so every run starts by calibrating.
         self.log("Demo mode: all frames are SIMULATED." if demo_mode else "Real camera mode.")
         self._update_status()
 
     # ---------------------------------------------------------------- layout
     def _build_run_view(self) -> None:
+        """Top bar (status + arm safety), live camera on the left, and on the right
+        the last result above three tabs: Calibration, Testing, Run."""
+        # ---- top bar: always visible
         self.camera_pill, self.cal_pill, self.arduino_pill = QLabel(), QLabel(), QLabel()
-        pills = QHBoxLayout()
+        top = QHBoxLayout()
         for p in (self.camera_pill, self.cal_pill, self.arduino_pill):
-            pills.addWidget(p)
-        pills.addStretch()
-        debug_btn = QPushButton("Debug panels (Ctrl+D)")
-        debug_btn.clicked.connect(lambda: self.toggle_debug(not self._debug_visible()))
-        pills.addWidget(debug_btn)
+            top.addWidget(p)
+        top.addStretch()
+        self.harvest_enabled = QCheckBox("Arm enabled")
+        self.harvest_enabled.setToolTip(
+            "Powers the servos: the arm moves to rest now, and DETECT + HARVEST picks "
+            "valid spears. Always off when the app starts."
+        )
+        self.harvest_enabled.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.harvest_enabled.setChecked(False)  # never remembered: OFF at every start
+        self.harvest_enabled.toggled.connect(self._toggle_harvest)
+        self.stop_button = QPushButton("STOP ARM")
+        self.stop_button.setToolTip("Halt both servos where they are, even mid-pick")
+        _paint(self.stop_button, RED, 16)
+        self.stop_button.setMinimumWidth(140)
+        self.stop_button.clicked.connect(self.stop_arm)
+        top.addWidget(self.harvest_enabled)
+        top.addWidget(self.stop_button)
 
-        setup = QGroupBox("Setup (once per run)")
+        # ---- left: live camera
+        self.live_view = ImageView("No camera connected")
+        self.live_info = QLabel("")
+        self.live_info.setStyleSheet(f"color: {MUTED};")
+        self.steady_label = QLabel("")
+        self.steady_label.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.steady_override = QCheckBox("Override: judge even if not steady")
+        self.steady_override.setToolTip(
+            "Normally a detection is refused until the image has been still for a few "
+            "frames. With this ticked it waits the same short time, then judges anyway "
+            "and shows a warning."
+        )
+        self.steady_override.setChecked(False)  # never remembered: OFF at every start
+        self._steady_prev: tuple[int, np.ndarray] | None = None
+        steady_row = QHBoxLayout()
+        steady_row.addWidget(self.steady_label)
+        steady_row.addStretch()
+        steady_row.addWidget(self.steady_override)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(self.live_view, 1)
+        left_layout.addLayout(steady_row)
+        left_layout.addWidget(self.live_info)
+
+        # ---- right, top: the last result
+        self.decision_label = QLabel("–")
+        self.decision_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {MUTED};")
+        self.height_label = QLabel("Height: –")
+        self.color_label = QLabel("Colour: –")
+        for lbl in (self.height_label, self.color_label):
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("font-size: 24px;")
+        self.align_label = QLabel("")
+        self.align_label.setToolTip(
+            "Where the spear stands against the slot the gripper closes on. It does not "
+            "change the height or colour verdict."
+        )
+        self.reason_label = QLabel("")
+        self.warning_label = QLabel("")
+        self.last_label = QLabel("")
+        for lbl in (self.align_label, self.reason_label, self.warning_label, self.last_label):
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setWordWrap(True)
+        self.reason_label.setStyleSheet("font-size: 15px;")
+        self.warning_label.setStyleSheet(f"color: {AMBER};")
+        self.last_label.setStyleSheet(f"font-size: 15px; color: {MUTED};")
+        result = QFrame()
+        result.setObjectName("result")
+        result.setStyleSheet(
+            "#result { border: 1px solid rgba(136, 136, 136, 0.4); border-radius: 10px; }"
+        )
+        result_layout = QVBoxLayout(result)
+        measures = QHBoxLayout()
+        measures.addWidget(self.height_label)
+        measures.addWidget(self.color_label)
+        result_layout.addWidget(self.decision_label)
+        result_layout.addLayout(measures)
+        for w in (self.align_label, self.reason_label, self.warning_label, self.last_label):
+            result_layout.addWidget(w)
+
+        # ---- right, bottom: tabs
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet("QTabBar::tab { font-size: 16px; padding: 8px 22px; }")
+        self.calibration_tab = self._build_calibration_tab()
+        self.testing_tab = self._build_testing_tab()
+        self.run_tab = self._build_run_tab()
+        self.tabs.addTab(self.calibration_tab, "1  Calibration")
+        self.tabs.addTab(self.testing_tab, "2  Testing")
+        self.tabs.addTab(self.run_tab, "3  Run")
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addWidget(result)
+        right_layout.addWidget(self.tabs, 1)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        split.setChildrenCollapsible(False)
+        split.setSizes([450, 650])  # proportions; the user can drag the divider
+
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.addLayout(top)
+        if self.demo_mode:
+            banner = QLabel("SIMULATED DEMO — synthetic frames, not a real camera")
+            banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            banner.setStyleSheet(f"background: {BLUE}; color: white; padding: 6px;")
+            layout.addWidget(banner)
+        layout.addWidget(split, 1)
+        self.setCentralWidget(central)
+        self.lcd_label = QLabel("")
+        self.lcd_label.setStyleSheet(f"font-family: Menlo; color: {MUTED};")
+        self.statusBar().addPermanentWidget(self.lcd_label)
+        # Space is the detect key: no button may take keyboard focus and swallow it.
+        for button in central.findChildren(QPushButton):
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for box in central.findChildren(QCheckBox):
+            box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def _build_calibration_tab(self) -> QWidget:
+        connections = QGroupBox("Connections")
+        self.connect_camera_button = QPushButton("Connect camera")
+        self.connect_camera_button.clicked.connect(lambda: self.connect_camera(None))
+        self.connect_arduino_button = QPushButton("Connect Arduino")
+        self.connect_arduino_button.setToolTip(
+            "Finds the Uno by itself. To pick a port by hand: Advanced → Arduino."
+        )
+        self.connect_arduino_button.clicked.connect(self.connect_arduino_auto)
+        row = QHBoxLayout(connections)
+        row.addWidget(self.connect_camera_button)
+        row.addWidget(self.connect_arduino_button)
+        row.addStretch()
+
+        setup = QGroupBox("Calibrate (every session: nothing is remembered)")
         grid = QGridLayout(setup)
         self.step_buttons = {
             "board": QPushButton("1. Calibrate board"),
-            "swatch": QPushButton("2. Select black PLA swatch"),
+            "swatch": QPushButton("2. Sample black swatch"),
             "backdrop": QPushButton("3. Remove board, capture backdrop"),
         }
         self.step_buttons["board"].clicked.connect(self.calibrate)
         self.step_buttons["swatch"].clicked.connect(self.select_swatch)
         self.step_buttons["backdrop"].clicked.connect(self.capture_backdrop)
         self.step_labels = {k: QLabel("–") for k in self.step_buttons}
-        for row, key in enumerate(self.step_buttons):
-            grid.addWidget(self.step_buttons[key], row, 0)
-            grid.addWidget(self.step_labels[key], row, 1)
+        for r, key in enumerate(self.step_buttons):
+            self.step_buttons[key].setMinimumHeight(44)
+            self.step_labels[key].setStyleSheet("font-size: 15px;")
+            self.step_labels[key].setWordWrap(True)
+            grid.addWidget(self.step_buttons[key], r, 0)
+            grid.addWidget(self.step_labels[key], r, 1)
         grid.setColumnStretch(1, 1)
-        save = QPushButton("Save calibration")
-        save.clicked.connect(lambda: self.save_calibration(BOARD_CALIBRATION_PATH))
-        load = QPushButton("Load calibration")
-        load.clicked.connect(lambda: self.load_calibration(BOARD_CALIBRATION_PATH))
         self.ack_button = QPushButton("Acknowledge: same camera, new index")
         self.ack_button.clicked.connect(self.acknowledge_camera_index)
         self.ack_button.hide()
-        cal_row = QHBoxLayout()
-        for w in (save, load, self.ack_button):
-            cal_row.addWidget(w)
+        extra = QHBoxLayout()
+        extra.addWidget(self.ack_button)
         if self.demo_mode:
             quick = QPushButton("Use demo calibration")
             quick.setToolTip("Runs all three steps on SIMULATED frames")
             quick.clicked.connect(self.use_demo_calibration)
-            cal_row.addWidget(quick)
-        cal_row.addStretch()
-        grid.addLayout(cal_row, 3, 0, 1, 2)
+            extra.addWidget(quick)
+        extra.addStretch()
+        grid.addLayout(extra, 3, 0, 1, 2)
+
+        hint = QLabel(
+            "Place the board so the yellow slot lines in the camera view sit where the "
+            "spear will stand. Then go to Testing."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {MUTED};")
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(connections)
+        layout.addWidget(setup)
+        layout.addWidget(hint)
+        layout.addStretch()
+        return tab
+
+    def _build_testing_tab(self) -> QWidget:
+        self.test_button = QPushButton("DETECT ONLY  (Space)")
+        self.test_button.setToolTip("Measures and lights the LEDs. The arm never moves from here.")
+        self.test_button.setMinimumHeight(64)
+        _paint(self.test_button, BLUE, 22)
+        self.test_button.clicked.connect(lambda: self.detect(allow_pick=False))
+
+        arm = QGroupBox("Move the arm by hand (needs Arm enabled)")
+        grid = QGridLayout(arm)
+        self.jog_buttons: dict[str, QPushButton] = {}
+        for r, (servo, title, moves) in enumerate(JOG_MOVES):
+            grid.addWidget(QLabel(title), r, 0)
+            for c, (field, text) in enumerate(moves):
+                button = QPushButton(text)
+                button.setMinimumHeight(36)
+                button.clicked.connect(lambda _=False, s=servo, f=field: self.jog(s, f))
+                self.jog_buttons[field] = button
+                grid.addWidget(button, r, c + 1)
+        note = QLabel("Angles and timings: Advanced → Parameters → Harvest (arm).")
+        note.setStyleSheet(f"color: {MUTED};")
+        grid.addWidget(note, len(JOG_MOVES), 0, 1, 4)
+
+        tools = QGroupBox("Tools")
+        tools_row = QHBoxLayout(tools)
+        for text, slot, tip in (
+            ("Re-analyse last burst", self.reanalyze, "Same frames, current parameters. No LEDs."),
+            ("Save snapshot", self.save_snapshot, "One camera frame to captures/"),
+            ("Save last burst", self.save_burst, "The frames of the last detection"),
+            (
+                "Advanced…  (Ctrl+D)",
+                lambda: self.toggle_debug(not self._debug_visible()),
+                "Parameters, algorithm view, Arduino port, log",
+            ),
+        ):
+            button = QPushButton(text)
+            button.setToolTip(tip)
+            button.clicked.connect(slot)
+            tools_row.addWidget(button)
+        tools_row.addStretch()
+
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(self.test_button)
+        layout.addWidget(arm)
+        layout.addWidget(tools)
+        layout.addStretch()
+        return tab
+
+    def _build_run_tab(self) -> QWidget:
+        self.start_run_button = QPushButton("Start run")
+        _paint(self.start_run_button, GREEN, 18)
+        self.start_run_button.clicked.connect(self.start_run)
+        self.stop_run_button = QPushButton("Stop run")
+        _paint(self.stop_run_button, "#455a64", 18)
+        self.stop_run_button.setEnabled(False)
+        self.stop_run_button.clicked.connect(self.stop_run)
+        for button in (self.start_run_button, self.stop_run_button):
+            button.setMinimumSize(130, 48)
+        self.run_timer_label = QLabel("00:00.0")
+        self.run_timer_label.setStyleSheet("font-family: Menlo; font-size: 40px; font-weight: 700;")
+        run_row = QHBoxLayout()
+        run_row.addWidget(self.start_run_button)
+        run_row.addWidget(self.stop_run_button)
+        run_row.addStretch()
+        run_row.addWidget(self.run_timer_label)
 
         self.detect_button = QPushButton("DETECT  (Space)")
-        self.detect_button.setMinimumHeight(64)
-        self.detect_button.setStyleSheet("font-size: 22px; font-weight: 600;")
+        self.detect_button.setMinimumHeight(72)
+        _paint(self.detect_button, BLUE, 24)
         self.detect_button.clicked.connect(self.detect)
-        self.wait_still = QCheckBox("Wait until the image is still before capturing")
-        self.wait_still.setChecked(True)
+        self.run_summary_label = QLabel("No run yet. Start run to time and save each spear.")
+        self.run_summary_label.setWordWrap(True)
+        self.run_summary_label.setStyleSheet(f"color: {MUTED};")
+        self.run_table = QTableWidget(0, len(RUN_COLUMNS))
+        self.run_table.setHorizontalHeaderLabels(RUN_COLUMNS)
+        self.run_table.verticalHeader().hide()
+        self.run_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.run_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.run_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.run_table.setStyleSheet("font-size: 15px;")
 
-        self.decision_label = QLabel("–")
-        self.decision_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.decision_label.setStyleSheet("font-size: 54px; font-weight: 700; color: #757575;")
-        self.height_label = QLabel("Height: –")
-        self.color_label = QLabel("Colour: –")
-        for lbl in (self.height_label, self.color_label):
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("font-size: 24px;")
-        self.reason_label = QLabel("")
-        self.reason_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.reason_label.setWordWrap(True)
-        self.reason_label.setStyleSheet("font-size: 15px;")
-        self.warning_label = QLabel("")
-        self.warning_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.warning_label.setWordWrap(True)
-        self.warning_label.setStyleSheet(f"color: {AMBER};")
-        experimental = QLabel(
-            "EXPERIMENTAL: measurements are not yet validated on real spears. "
-            "A result is never a harvest command."
-        )
-        experimental.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        experimental.setStyleSheet("color: #757575; font-size: 11px;")
-
-        layout = QVBoxLayout()
-        layout.addLayout(pills)
-        if self.demo_mode:
-            banner = QLabel("SIMULATED DEMO — synthetic frames, not a real camera")
-            banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            banner.setStyleSheet(f"background: {BLUE}; color: white; padding: 6px;")
-            layout.addWidget(banner)
-        layout.addWidget(setup)
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addLayout(run_row)
         layout.addWidget(self.detect_button)
-        layout.addWidget(self.wait_still)
-        layout.addSpacing(12)
-        for w in (self.decision_label, self.height_label, self.color_label, self.reason_label):
-            layout.addWidget(w)
-        layout.addWidget(self.warning_label)
-        self.lcd_label = QLabel("")
-        self.lcd_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lcd_label.setStyleSheet("font-family: Menlo; color: #555;")
-        layout.addWidget(self.lcd_label)
-        layout.addStretch()
-        layout.addWidget(experimental)
-        central = QWidget()
-        central.setLayout(layout)
-        central.setMaximumWidth(760)
-        wrapper = QWidget()
-        outer = QHBoxLayout(wrapper)
-        outer.addStretch()
-        outer.addWidget(central, 1)
-        outer.addStretch()
-        self.setCentralWidget(wrapper)
+        layout.addWidget(self.run_summary_label)
+        layout.addWidget(self.run_table, 1)
+        return tab
 
     def _build_debug_docks(self) -> None:
         scenes = list(demo.DEMO_SCENES) if self.demo_mode else None
         self.camera_panel = CameraPanel(scenes)
+        self.camera_panel.show_detection.setChecked(True)  # the main view shows it too
         self.camera_panel.index.setValue(self.settings.camera.index)
         self.camera_panel.connect_requested.connect(self.connect_camera)
         self.camera_panel.disconnect_requested.connect(self.disconnect_camera)
@@ -328,7 +539,7 @@ class MainWindow(QMainWindow):
             action.triggered.connect(slot)
             file_menu.addAction(action)
         view = self.menuBar().addMenu("&View")
-        self.debug_action = QAction("Debug panels", self, checkable=True)
+        self.debug_action = QAction("Advanced panels", self, checkable=True)
         self.debug_action.setShortcut(QKeySequence("Ctrl+D"))
         self.debug_action.toggled.connect(self.toggle_debug)
         view.addAction(self.debug_action)
@@ -381,6 +592,7 @@ class MainWindow(QMainWindow):
 
     def _set_buttons_enabled(self, on: bool) -> None:
         self.detect_button.setEnabled(on)
+        self.test_button.setEnabled(on)
         for b in self.step_buttons.values():
             b.setEnabled(on)
 
@@ -390,9 +602,9 @@ class MainWindow(QMainWindow):
     def _require_camera(self) -> bool:
         if self._camera_running():
             return True
-        self.log("No camera running: connect one first (debug panels > Camera).", "WARN")
+        self.log("No camera running: connect one first (Calibration tab).", "WARN")
         QMessageBox.information(
-            self, "No camera", "Connect a camera first (Ctrl+D → Camera panel → Connect)."
+            self, "No camera", "Connect a camera first (Calibration tab → Connect camera)."
         )
         return False
 
@@ -497,7 +709,6 @@ class MainWindow(QMainWindow):
                     f"Board calibrated: RMS {cal.reprojection_rms_px:.2f} px "
                     f"(~{cal.reprojection_rms_mm:.2f} mm), {cal.px_per_mm_at_spear:.2f} px/mm"
                 )
-                self._autosave()
             else:
                 self.log("Calibration REJECTED: " + "; ".join(cal.problems), "ERROR")
             for w in cal.warnings:
@@ -518,16 +729,31 @@ class MainWindow(QMainWindow):
         if image is None:
             return
         cal = self.cal
-        dialog = SwatchDialog(image, lambda roi: calib.select_swatch(cal, image, roi)[1], self)
-        if dialog.exec() and dialog.roi is not None:
-            sample, problems = calib.select_swatch(cal, image, dialog.roi)
+        if (cal.image_width, cal.image_height) != image.shape[1::-1]:
+            QMessageBox.information(
+                self,
+                "Swatch",
+                f"The saved calibration is for a {cal.image_width}x{cal.image_height} image; "
+                f"the camera now gives {image.shape[1]}x{image.shape[0]}. "
+                "Calibrate the board first.",
+            )
+            return
+        if cal.spec.swatch_rect_mm is not None:  # printed black square: no box to drag
+            sample, problems = calib.auto_select_swatch(cal, image, self.settings.calibration)
+            accepted = True
+        else:
+            dialog = SwatchDialog(image, lambda roi: calib.select_swatch(cal, image, roi)[1], self)
+            accepted = bool(dialog.exec()) and dialog.roi is not None
+            sample, problems = (
+                calib.select_swatch(cal, image, dialog.roi) if accepted else (None, [])
+            )
+        if accepted:
             if sample is None:
                 self._fail("Swatch", "; ".join(problems))
                 return
             self.cal = calib.with_swatch(cal, sample)
             s = sample.stats
             self.log(f"Swatch: L* {s.lab_median[0]:.1f}, C* {s.chroma_median:.1f}, {s.pixels} px")
-            self._autosave()
         self._update_status()
 
     def capture_backdrop(self) -> None:
@@ -552,7 +778,6 @@ class MainWindow(QMainWindow):
                 return
             self.cal = replace(self.cal, backdrop_reference=ref)
             self.log(f"Backdrop reference: L* {ref.lab_median[0]:.1f}")
-            self._autosave()
 
         self._run(work, done, "Capture backdrop")
 
@@ -572,12 +797,7 @@ class MainWindow(QMainWindow):
                 "WARN",
             )
             self.cal = replace(self.cal, camera_index=self.camera_index)
-            self._autosave()
         self._update_status()
-
-    def _autosave(self) -> None:
-        if not self.demo_mode and self.cal is not None:  # never overwrite with SIMULATED data
-            self.save_calibration(BOARD_CALIBRATION_PATH, quiet=True)
 
     def save_calibration(self, path: Path, quiet: bool = False) -> None:
         if self.cal is None:
@@ -602,28 +822,37 @@ class MainWindow(QMainWindow):
         self._update_status()
 
     # ---------------------------------------------------------------- detection
-    def detect(self) -> None:
+    def _space_pressed(self) -> None:
+        """Space detects. The arm may only pick when the Run tab is the one showing."""
+        self.detect(allow_pick=self.tabs.currentWidget() is self.run_tab)
+
+    def detect(self, allow_pick: bool = True) -> None:
+        if self.picking:
+            self.log("The arm is still moving: wait for the pick to finish.", "WARN")
+            return
         if self.busy or not self._require_camera():
             return
         grabber, s = self.grabber, self.settings
-        wait = self.wait_still.isChecked()
+        override = self.steady_override.isChecked()
         cal = self.cal or calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
         index = self._cal_camera_index()
         t0 = time.perf_counter()
 
         def work():
-            waited = None
-            if wait:
-                still, waited = grabber.wait_until_still(
-                    s.detection.still_max_motion, s.detection.still_timeout_s
-                )
-                if not still:
-                    waited = -waited  # negative: timed out while still moving
+            det = s.detection
+            still, waited = grabber.wait_until_still(
+                det.still_max_motion, det.still_timeout_s, det.still_frames
+            )
+            if not still:
+                if not override:
+                    return _NotSteady(waited)
+                waited = -waited  # negative: judged although still moving
             frames = [f.image for f in grabber.burst(max(1, s.detection.burst_frames))]
             t_captured = time.perf_counter()
             a = analyze_burst(frames, cal, s.detection, s.color, s.decision, index)
             return frames, a, waited, (t_captured - t0) * 1000, (time.perf_counter() - t0) * 1000
 
+        self._pick_allowed = allow_pick
         self.decision_label.setText("…")
         self._run(work, self._show_detection, "Detect")
 
@@ -641,22 +870,41 @@ class MainWindow(QMainWindow):
             return frames, a, None, 0.0, (time.perf_counter() - t0) * 1000
 
         self.log("Re-analysing the last burst with current parameters…")
-        self._run(work, self._show_detection, "Re-analyse")
+        # A re-analysis is for tuning: it must never light LEDs or move the arm.
+        self._run(work, lambda r: self._show_detection(r, act=False), "Re-analyse")
 
-    def _show_detection(self, result) -> None:
+    def _show_detection(self, result, act: bool = True) -> None:
+        if isinstance(result, _NotSteady):
+            self._show_not_steady(result)
+            return
         frames, a, waited, capture_ms, total_ms = result
         self.last_frames, self.last_analysis = frames, a
         d = a.decision
+        v = verdict(a, self.settings.decision.threshold_mm)
         color = DECISION_COLORS[d.decision]
         self.decision_label.setText(str(d.decision))
         self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {color};")
         if a.height is not None:
+            limit = self.settings.decision.threshold_mm
+            mark = f"✓ over {limit:.0f} mm" if v.height_ok else f"✗ not over {limit:.0f} mm"
             self.height_label.setText(
-                f"Height: {a.height.height_mm:.1f} ± {a.height.uncertainty_mm:.1f} mm"
+                f"Height: {a.height.height_mm:.1f} ± {a.height.uncertainty_mm:.1f} mm   {mark}"
+            )
+            self.color_label.setText(
+                f"Colour: {a.color.color}  ({a.color.confidence:.2f})   "
+                + ("✓ black" if v.color_ok else "✗ not black")
             )
         else:
-            self.height_label.setText("Height: –")
-        self.color_label.setText(f"Colour: {a.color.color}  ({a.color.confidence:.2f})")
+            self.height_label.setText("Height: –   no spear found")
+            self.color_label.setText("Colour: –")
+        for label, ok in ((self.height_label, v.height_ok), (self.color_label, v.color_ok)):
+            shade = "#757575" if not v.spear_found else (GREEN if ok else RED)
+            label.setStyleSheet(f"font-size: 24px; color: {shade};")
+        text, aligned = alignment(a.slot_offset_mm, self.settings.detection.slot_tolerance_mm)
+        self.align_label.setText(f"Position: {text}" if text else "")
+        self.align_label.setStyleSheet(
+            f"font-size: 18px; font-weight: 600; color: {GREEN if aligned else AMBER};"
+        )
         self.reason_label.setText(d.reasons[0] if d.reasons else "")
         warnings = list(d.warnings) + list(a.color.warnings)
         if waited is not None and waited < 0:
@@ -673,14 +921,233 @@ class MainWindow(QMainWindow):
         h = f"{a.height.height_mm:.1f}±{a.height.uncertainty_mm:.1f}" if a.height else "–"
         self.log(f"{d.decision}: h={h} colour={a.color.color} — {d.reasons[0]} ({timing})")
         self._log_csv(a, total_ms)
-        if self.link.connected:  # report to the LCD; a RESULT never actuates anything
-            h = a.height.height_mm if a.height else None
-            self._serial(
-                lambda: self.link.send_result(h, d.color, d.decision, d.confidence),
-                self._on_reply,
-                "Send result",
-                quiet=True,
+        if not act:
+            return
+        run = self.run if self.run is not None and self.run.active else None
+        if self.link.connected:
+            self._report_and_pick(a, v, run)
+        else:
+            self._record(run, a, v, _outcome(v))
+
+    def _show_not_steady(self, result: _NotSteady) -> None:
+        """Nothing was judged: no LEDs, no pick, nothing recorded."""
+        self.decision_label.setText("NOT STEADY")
+        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {AMBER};")
+        self.height_label.setText("Height: –")
+        self.color_label.setText("Colour: –")
+        for label in (self.height_label, self.color_label):
+            label.setStyleSheet("font-size: 24px;")
+        self.align_label.setText("")
+        self.reason_label.setText("")
+        self.warning_label.setText(
+            f"⚠ The image was still moving after {result.waited_s:.1f} s, so nothing was "
+            "judged. Press detect again, or tick Override under the camera."
+        )
+        self.log(f"Not steady after {result.waited_s:.1f} s: detection refused.", "WARN")
+
+    def _report_and_pick(self, a: SpearAnalysis, v, run: RunSession | None = None) -> None:
+        """LEDs first, then (only if harvesting is enabled and both are green) the pick."""
+        d, link, hs = a.decision, self.link, self.settings.harvest
+        pick = v.harvest and self.harvest_enabled.isChecked() and self._pick_allowed
+        h = a.height.height_mm if a.height else None
+        if not pick:
+            self._record(run, a, v, _outcome(v))
+
+        def work():
+            link.set_leds(v.top_led, v.bottom_led)
+            seconds = run_pick(link, hs) if pick else None
+            link.send_result(h, d.color, d.decision, d.confidence)  # LCD report only
+            return seconds
+
+        def done(seconds) -> None:
+            self.picking = False
+            if seconds is not None:
+                self.log(f"Pick finished in {seconds:.2f} s; arm back at rest.")
+                self._record(run, a, v, "harvested", seconds)
+                self._ready_for_next()
+
+        def failed() -> None:
+            self.picking = False
+            if pick:
+                self._record(run, a, v, "pick failed")
+
+        if pick:
+            self.picking = True
+            self.log("Both LEDs green: harvesting.")
+        elif v.harvest:
+            self.log("Valid spear, arm not moved (Testing detect, or the arm is not enabled).")
+        self._serial(work, done, "Harvest" if pick else "Send result", on_fail=failed)
+
+    # ---------------------------------------------------------------- runs
+    def start_run(self) -> None:
+        if self.run is not None and self.run.active:
+            return
+        tag = "sim_" if self.demo_mode else ""
+        folder = LOG_DIR / "runs" / f"{tag}run_{time.strftime('%Y%m%d_%H%M%S')}"
+        n = 1
+        while folder.exists():  # two runs started within the same second
+            n += 1
+            folder = folder.with_name(f"{folder.name.split('__')[0]}__{n}")
+        self.run = RunSession(folder, simulated=self.demo_mode)
+        self.run.start()
+        self.run_table.setRowCount(0)
+        self.last_label.setText("")
+        self.start_run_button.setEnabled(False)
+        self.stop_run_button.setEnabled(True)
+        self._update_run_summary()
+        self.log(f"Run started: saving to {folder}")
+
+    def stop_run(self) -> None:
+        run = self.run
+        if run is None or not run.active:
+            return
+        run.stop()
+        self.start_run_button.setEnabled(True)
+        self.stop_run_button.setEnabled(False)
+        self.run_timer_label.setText(format_elapsed(run.elapsed_s))
+        self._update_run_summary()
+        self.log(
+            f"Run stopped: {format_elapsed(run.elapsed_s)}, {run.harvested} harvested of "
+            f"{len(run.records)} judged. Saved to {run.folder}"
+        )
+
+    def _update_run_summary(self) -> None:
+        run = self.run
+        if run is None:
+            return
+        state = "RUNNING" if run.active else "stopped, saved"
+        self.run_summary_label.setText(
+            f"{state} · {run.harvested} harvested / {len(run.records)} judged · {run.folder}"
+        )
+
+    def _record(
+        self, run: RunSession | None, a: SpearAnalysis, v, outcome: str, pick_s: float | None = None
+    ) -> None:
+        """Note the outcome on screen and, when a run is going, save it to the run."""
+        h = a.height
+        text = f"{h.height_mm:.1f} mm, {a.color.color}" if h is not None else "no spear"
+        took = f" in {pick_s:.1f} s" if pick_s is not None else ""
+        self.last_label.setText(f"Last: {text}: {outcome}{took}")
+        if run is None:
+            return
+        rec = run.add(
+            height_mm=h.height_mm if h else None,
+            uncertainty_mm=h.uncertainty_mm if h else None,
+            colour=str(a.color.color),
+            colour_conf=a.color.confidence,
+            height_ok=v.height_ok,
+            color_ok=v.color_ok,
+            outcome=outcome,
+            pick_s=pick_s,
+        )
+        self._add_run_row(rec)
+        self._update_run_summary()
+
+    def _add_run_row(self, rec: SpearRecord) -> None:
+        row = self.run_table.rowCount()
+        self.run_table.insertRow(row)
+        cells = (
+            str(rec.number),
+            format_elapsed(rec.t_s),
+            "–" if rec.height_mm is None else f"{rec.height_mm:.1f} mm",
+            rec.colour,
+            rec.outcome,
+            "–" if rec.pick_s is None else f"{rec.pick_s:.1f} s",
+        )
+        for col, text in enumerate(cells):
+            item = QTableWidgetItem(text)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.run_table.setItem(row, col, item)
+        self.run_table.scrollToBottom()
+
+    def _ready_for_next(self) -> None:
+        """A spear was collected: clear its result so the screen is ready for the next."""
+        self.last_analysis = None  # also removes its outline from the live view
+        self.decision_label.setText("READY")
+        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {MUTED};")
+        self.height_label.setText("Height: –")
+        self.color_label.setText("Colour: –")
+        for label in (self.height_label, self.color_label):
+            label.setStyleSheet("font-size: 24px;")
+        self.align_label.setText("")
+        self.reason_label.setText("")
+        self.warning_label.setText("")
+
+    def _toggle_harvest(self, on: bool) -> None:
+        def revert() -> None:
+            self.harvest_enabled.blockSignals(True)
+            self.harvest_enabled.setChecked(not on)
+            self.harvest_enabled.blockSignals(False)
+            self._update_detect_label()
+
+        self._update_detect_label()
+        if not self.link.connected:
+            if on:
+                QMessageBox.information(
+                    self, "Harvesting", "Connect the Arduino first (Calibration tab)."
+                )
+                revert()
+            return
+        if on:
+            self.log("Enabling harvesting: servos powered, arm moving to rest.", "WARN")
+
+        def done(_reply) -> None:
+            self.log(
+                "Harvesting enabled: arm at rest." if on else "Harvesting disabled: servos limp."
             )
+
+        self._serial(
+            lambda: self.link.enable_actuators(on), done, "Enable harvesting", on_fail=revert
+        )
+
+    def jog(self, servo: str, field: str) -> None:
+        """Move one servo to one of the pick positions (Testing tab)."""
+        if self.picking or not (self.link.connected and self.harvest_enabled.isChecked()):
+            return
+        hs = self.settings.harvest
+        angle = getattr(hs, field)
+        rate = hs.swing_ms_per_deg if servo == "SWING" else hs.grip_ms_per_deg
+
+        def finished(*_args) -> None:
+            self.picking = False
+
+        self.picking = True
+        self.log(f"Arm test: {servo} -> {angle}")
+        self._serial(
+            lambda: self.link.move_servo(servo, angle, rate), finished, "Arm test", on_fail=finished
+        )
+
+    def connect_arduino_auto(self) -> None:
+        """Connect without choosing a port: the saved one, else the first likely Uno."""
+        if self.link.connected:
+            self.log("Arduino is already connected.")
+            return
+        if self.demo_mode:
+            self.connect_arduino(SIMULATED_PORT)
+            return
+        ports = [p for p in list_ports(include_simulated=False)]
+        saved = [p for p in ports if p.device == self.settings.serial.port]
+        likely = saved or [p for p in ports if p.likely_arduino]
+        if not likely:
+            QMessageBox.information(
+                self,
+                "Arduino",
+                "No Arduino found. Check the USB cable, and that the Arduino IDE's serial "
+                "monitor is closed. To pick a port by hand: Advanced → Arduino.",
+            )
+            return
+        self.connect_arduino(likely[0].device)
+
+    def _update_detect_label(self) -> None:
+        on = self.harvest_enabled.isChecked()
+        self.detect_button.setText("DETECT + HARVEST  (Space)" if on else "DETECT  (Space)")
+
+    def stop_arm(self) -> None:
+        """Halt the servos where they are. Works while a pick is in progress."""
+        if not self.link.connected:
+            return
+        self.log("STOP sent to the arm.", "WARN")
+        self._serial(self.link.stop, lambda _r: None, "Stop arm", quiet=True)
 
     def _log_csv(self, a: SpearAnalysis, total_ms: float) -> None:
         h = a.height
@@ -768,16 +1235,27 @@ class MainWindow(QMainWindow):
         self.arduino_panel.select_port(port)
         self.settings.serial.port = None if port == SIMULATED_PORT else port
 
-        def done(_result) -> None:
+        ready = self.cal is not None and not self.cal.missing_steps
+        state = StatusState.CALIBRATED if ready else StatusState.UNCALIBRATED
+
+        def work():
+            # Open and report status in one task, so the status report cannot land
+            # after (and hide the reply to) the operator's first command.
+            self.link.open(port)
+            return self.link.send_status(state)
+
+        def done(reply) -> None:
             self.log(f"Arduino connected on {port}")
-            ready = self.cal is not None and not self.cal.missing_steps
-            state = StatusState.CALIBRATED if ready else StatusState.UNCALIBRATED
-            self._serial(lambda: self.link.send_status(state), self._on_reply, "Status", True)
+            self._on_reply(reply)
 
         self.log(f"Connecting to Arduino on {port} (the Uno resets: ~2 s)…")
-        self._serial(lambda: self.link.open(port), done, "Connect Arduino")
+        self._serial(work, done, "Connect Arduino")
 
     def disconnect_arduino(self) -> None:
+        self.harvest_enabled.blockSignals(True)  # the firmware disables on the next HELLO
+        self.harvest_enabled.setChecked(False)
+        self.harvest_enabled.blockSignals(False)
+        self._update_detect_label()
         self.link.close()
         self.link.port = None
         self.log("Arduino disconnected.")
@@ -813,12 +1291,14 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- status
     def _tick(self) -> None:
+        if self.run is not None and self.run.active:
+            self.run_timer_label.setText(format_elapsed(self.run.elapsed_s))
         g = self.grabber
         if g is not None and g.error and g.error != self._reported_error:
             self._reported_error = g.error
             self.log(g.error, "ERROR")
             self._update_status()
-        if g is None or not self.docks[0].isVisible():
+        if g is None:
             return
         frame = g.latest()
         if frame is None:
@@ -835,13 +1315,30 @@ class MainWindow(QMainWindow):
             and self.camera_panel.show_detection.isChecked()
         ):
             image = draw_detection_overlay(image, self.last_analysis, cal)
-        self.camera_panel.view.set_image(image)
+        self.live_view.set_image(image)
+        self._update_steadiness(frame)
+        if self.docks[0].isVisible():
+            self.camera_panel.view.set_image(image)
         info = g.info
         if info is not None:
             name = getattr(g.source, "name", info.name)  # demo scene may have changed
-            self.camera_panel.info.setText(
-                f"{name} · {info.width}x{info.height} · measured {g.fps_measured:.1f} fps"
-            )
+            text = f"{name} · {info.width}x{info.height} · measured {g.fps_measured:.1f} fps"
+            self.live_info.setText(text)
+            self.camera_panel.info.setText(text)
+
+    def _update_steadiness(self, frame) -> None:
+        """Live meter under the camera: the same score the detect gate uses."""
+        prev, self._steady_prev = self._steady_prev, (frame.index, frame.image)
+        if prev is None or prev[0] == frame.index or prev[1].shape != frame.image.shape:
+            return
+        score = motion_score(prev[1], frame.image)
+        steady = score < self.settings.detection.still_max_motion
+        self.steady_label.setText(
+            f"● Steady ({score:.1f})" if steady else f"● Moving ({score:.1f})"
+        )
+        self.steady_label.setStyleSheet(
+            f"font-size: 16px; font-weight: 600; color: {GREEN if steady else AMBER};"
+        )
 
     def _update_status(self) -> None:
         g = self.grabber
@@ -888,6 +1385,18 @@ class MainWindow(QMainWindow):
         if problems:
             self.warning_label.setText("\n".join(f"⚠ {p}" for p in problems))
 
+        ready = cal is not None and cal.valid and not problems and not cal.missing_steps
+        self.tabs.setTabText(0, "1  Calibration ✓" if ready else "1  Calibration")
+        arm_ready = self.link.connected and self.harvest_enabled.isChecked()
+        for button in self.jog_buttons.values():
+            button.setEnabled(arm_ready)
+        self.connect_arduino_button.setText(
+            "Arduino connected ✓" if self.link.connected else "Connect Arduino"
+        )
+        self.connect_camera_button.setText(
+            "Reconnect camera" if g is not None and not g.error else "Connect camera"
+        )
+
         ok, todo = "✓", "✗"
         self.step_labels["board"].setText(
             f"{ok} RMS {cal.reprojection_rms_px:.2f} px"
@@ -912,6 +1421,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self.timer.stop()
         self.heartbeat.stop()
+        self.stop_run()  # a run left going is still saved as finished
         self.link.close()
         if self.grabber is not None:
             self.grabber.stop()
@@ -920,6 +1430,20 @@ class MainWindow(QMainWindow):
 
 
 _EMPTY_CAL = calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
+
+
+class _NotSteady:
+    """Result of a detection that was refused because the image kept moving."""
+
+    def __init__(self, waited_s: float) -> None:
+        self.waited_s = waited_s
+
+
+def _outcome(v) -> str:
+    """What happened to a spear the arm did not pick."""
+    if not v.spear_found:
+        return "no spear"
+    return "valid, not picked" if v.harvest else "rejected"
 
 
 def load_settings() -> AppSettings:
@@ -931,14 +1455,18 @@ def load_settings() -> AppSettings:
     return AppSettings()
 
 
-def run_gui(demo_mode: bool = False, camera_index: int | None = None) -> int:
+def run_gui(
+    demo_mode: bool = False, camera_index: int | None = None, rotate_deg: int | None = None
+) -> int:
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("ME-320 Sensing Lab")
     settings = load_settings()
     if camera_index is not None:
         settings.camera.index = camera_index
+    if rotate_deg is not None:
+        settings.camera.rotate_deg = rotate_deg
     window = MainWindow(settings, demo_mode)
-    window.show()
+    window.showMaximized()
     window.connect_camera(None if demo_mode else settings.camera.index)
     port = SIMULATED_PORT if demo_mode else settings.serial.port
     if port and port in {p.device for p in list_ports()}:

@@ -51,14 +51,22 @@ class CameraSettings:
     width: int = 1280
     height: int = 720
     use_avfoundation: bool = True
+    # Clockwise rotation applied to every frame: 0, 90, 180 or 270. The robot's camera
+    # is mounted on its side (world-up is image-right), which 270 turns upright.
+    rotate_deg: int = 0
 
 
 @dataclass
 class CalibrationSettings:
     """Quality gates for accepting a board calibration."""
 
+    # The fit passes if it is within the pixel limit OR the millimetre limit. The pixel
+    # limits suit a distant board (~2.5 px/mm, where 1.5 px is 0.6 mm); up close the
+    # same physical error spans more pixels, so it is judged in millimetres.
     max_reprojection_rms_px: float = 1.5
     max_reprojection_max_px: float = 4.0
+    max_reprojection_rms_mm: float = 0.6
+    max_reprojection_max_mm: float = 1.6
     min_marker_side_px: float = 20.0
     # Black-PLA swatch ROI checks
     swatch_min_pixels: int = 150
@@ -93,8 +101,16 @@ class DetectionSettings:
     edge_uncertainty_px: float = 0.75
     camera_distance_mm: float = 250.0  # PLACEHOLDER: measure on the robot
     depth_variation_mm: float = 2.0  # PLACEHOLDER: spear-vs-board depth variation
+    # Board v2 (camera close-up, spear base below the view): the spear is looked for
+    # in a column around the slot and must reach the bottom of what the camera sees.
+    # Half-width of the searched area around the slot. Wide enough for the whole camera
+    # view: the slot is where the gripper closes, not a condition for measuring.
+    slot_search_half_width_mm: float = 45.0
+    min_visible_tip_mm: float = 8.0  # at least this much spear must be in view
+    slot_tolerance_mm: float = 2.0  # spear centre further than this from the slot: warning
     still_max_motion: float = 2.0  # grey levels; see camera.wait_until_still
     still_timeout_s: float = 1.0
+    still_frames: int = 3  # frames in a row that must be still (~0.1 s at 30 fps)
 
 
 @dataclass
@@ -123,6 +139,29 @@ class DecisionSettings:
 
 
 @dataclass
+class HarvestSettings:
+    """Servo angles and speeds for one pick (docs/SETUP_GROUND_TRUTH.md).
+
+    The firmware steps a servo one degree every `ms_per_deg` and reports DONE when its
+    count reaches the target. If that is faster than the servo can really turn, DONE
+    arrives early: raise the value, or the settle time, if the gripper closes too soon.
+    """
+
+    swing_rest_deg: int = 0  # towards the camera
+    swing_spear_deg: int = 98  # aligned with the spear
+    swing_release_deg: int = 180  # away from the camera
+    grip_open_deg: int = 10
+    grip_closed_deg: int = 172  # tested grip on a 9 mm spear (180 would stall)
+    swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s
+    grip_ms_per_deg: int = 3  # open to closed in about 0.5 s
+    settle_after_swing_s: float = 0.10
+    # Seen on the robot 2026-11-26: with 0.15 s the arm swung away before the jaws had
+    # closed. The gripper closes reliably when given 2 s; 0.6 s is a first, untuned cut.
+    settle_after_close_s: float = 0.60
+    settle_after_open_s: float = 0.15  # the spear drops as soon as the jaws start to open
+
+
+@dataclass
 class SerialSettings:
     port: str | None = None
     baud: int = 115200
@@ -137,4 +176,5 @@ class AppSettings:
     detection: DetectionSettings = field(default_factory=DetectionSettings)
     color: ColorSettings = field(default_factory=ColorSettings)
     decision: DecisionSettings = field(default_factory=DecisionSettings)
+    harvest: HarvestSettings = field(default_factory=HarvestSettings)
     serial: SerialSettings = field(default_factory=SerialSettings)

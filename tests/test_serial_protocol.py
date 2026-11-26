@@ -161,3 +161,53 @@ def test_result_round_trip():
 def test_parse_malformed_commands_raise(line):
     with pytest.raises(ProtocolError):
         parse_command(line)
+
+
+# ------------------------------------------------ LEDs and servos (added 2026-11-26)
+
+
+def test_actuator_packets():
+    from me320_sensing import serial_link as sl
+
+    assert sl.pack_leds(1, "G", "R") == b"LEDS,1,G,R\n"
+    assert sl.pack_leds(2, "OFF", "B") == b"LEDS,2,OFF,B\n"
+    assert sl.pack_enable(3, True) == b"ENABLE,3,1\n"
+    assert sl.pack_enable(4, False) == b"ENABLE,4,0\n"
+    assert sl.pack_servo(5, "SWING", 98, 4) == b"SERVO,5,SWING,98,4\n"
+    assert sl.pack_servo(6, "GRIP", 172, 0) == b"SERVO,6,GRIP,172,0\n"
+    assert sl.pack_stop(7) == b"STOP,7\n"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda sl: sl.pack_leds(1, "X", "R"),
+        lambda sl: sl.pack_leds(1, "g", "R"),
+        lambda sl: sl.pack_servo(1, "SWING", 181, 4),
+        lambda sl: sl.pack_servo(1, "SWING", 90.5, 4),
+        lambda sl: sl.pack_servo(1, "GRIP", 9, 3),
+        lambda sl: sl.pack_servo(1, "ELBOW", 90, 3),
+        lambda sl: sl.pack_servo(1, "SWING", 90, 100),
+        lambda sl: sl.pack_servo(1, "SWING", 90, -1),
+    ],
+)
+def test_bad_actuator_packets_are_rejected(call):
+    from me320_sensing import serial_link as sl
+
+    with pytest.raises(ValueError):
+        call(sl)
+
+
+def test_actuator_commands_parse():
+    from me320_sensing import serial_link as sl
+
+    parsed = sl.parse_command(b"SERVO,5,SWING,98,4\n")
+    assert (parsed.command, parsed.seq, parsed.fields) == (
+        sl.Command.SERVO,
+        5,
+        ("SWING", "98", "4"),
+    )
+    assert sl.parse_command(b"LEDS,1,G,R\n").fields == ("G", "R")
+    for bad in (b"SERVO,5,SWING,98\n", b"LEDS,1,G\n", b"ENABLE,1,2\n", b"SERVO,1,GRIP,5,3\n"):
+        with pytest.raises(sl.ProtocolError):
+            sl.parse_command(bad)

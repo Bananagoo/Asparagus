@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from me320_sensing.calibration import BoardCalibration, detect_markers, sheet_to_image
+from me320_sensing.calibration import BoardCalibration, any_board_markers, sheet_to_image
 from me320_sensing.color import (
     PatchStats,
     classify_burst,
@@ -54,6 +54,11 @@ from me320_sensing.models import (
 EXPERIMENTAL_NOTE = "EXPERIMENTAL: length/colour algorithm not validated on real spears"
 _TOP_MARGIN_MM = 115.0  # rectified region starts this far above the 0 mm line
 BACKDROP_STRIP_MM = 8.0  # top of the view: above the tallest spear, backdrop only
+# Board v2 view (spear heights): from above the printed black square down to below
+# anything the mounted camera can see. The top strip is blank paper / plain backdrop.
+_V2_VIEW_TOP_HEIGHT_MM = 162.0
+_V2_VIEW_BOTTOM_HEIGHT_MM = 35.0
+_FLATTEN_MM = 40.0  # lighting is evened out over this width: a spear plus a marker fit in it
 
 
 # ------------------------------------------------------------ rectified view
@@ -88,8 +93,15 @@ def make_view_geometry(cal: BoardCalibration, settings: DetectionSettings) -> Vi
     # Oversample ~2x the native scale so sub-pixel edges and the +/-2 mm band span
     # enough rows; interpolation adds no information, only finer bookkeeping.
     s = float(np.clip(2 * (cal.px_per_mm_at_spear or 3.0), 3.0, 8.0))
-    x0, x1 = settings.search_x_min_mm, settings.search_x_max_mm
-    y0, y1 = SPEAR_ZERO_Y_MM - _TOP_MARGIN_MM, SHEET_CUT_Y_MM - 1.0
+    spec = cal.spec
+    if spec.slot_mm is not None:  # close-up board: a column around the slot
+        half = settings.slot_search_half_width_mm
+        x0, x1 = spec.slot_mm[0] - half, spec.slot_mm[0] + half
+        y0 = spec.height_to_y(_V2_VIEW_TOP_HEIGHT_MM)
+        y1 = spec.height_to_y(_V2_VIEW_BOTTOM_HEIGHT_MM)
+    else:
+        x0, x1 = settings.search_x_min_mm, settings.search_x_max_mm
+        y0, y1 = SPEAR_ZERO_Y_MM - _TOP_MARGIN_MM, SHEET_CUT_Y_MM - 1.0
     return ViewGeometry(x0, y0, s, int(math.ceil((x1 - x0) * s)), int(math.ceil((y1 - y0) * s)))
 
 
@@ -130,7 +142,8 @@ def capture_backdrop_reference(
         return None, ["backdrop strip is outside the camera image"]
     stats = patch_stats(pixels)
     problems = []
-    if detect_markers(frames[0]).corners:
+    # A close-up board may stay behind the spear as the backdrop; the v1 sheet may not.
+    if cal.spec.slot_mm is None and any_board_markers(frames[0]):
         problems.append("calibration board still in view: remove it first")
     if stats.saturated_fraction > 0.05:
         problems.append("backdrop overexposed (clipped): reduce light or exposure")
@@ -157,6 +170,7 @@ class FrameMeasurement:
     candidates: int = 0
     lighting_gain: float | None = None  # reference / current backdrop brightness
     contour: np.ndarray | None = None  # rectified px, for the overlay
+    tip_obscured: bool = False  # the tip ends against something dark beside it (a marker)
 
 
 def _subpixel_peak(values: np.ndarray, i: int) -> float:
@@ -245,10 +259,24 @@ def _find_junction(
 
 
 def foreground(
-    view: np.ndarray, valid: np.ndarray, geo: ViewGeometry, s: DetectionSettings
+    view: np.ndarray,
+    valid: np.ndarray,
+    geo: ViewGeometry,
+    s: DetectionSettings,
+    flatten_mm: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """(Lab image, colour distance from backdrop, raw spear mask) or None if no pixels."""
+    """(Lab image, colour distance from backdrop, raw spear mask) or None if no pixels.
+
+    With `flatten_mm`, uneven lighting is removed first: along each row the backdrop
+    brightness is taken as the bright envelope over that width (wider than a spear
+    plus a marker), so a shaded part of the backdrop is not mistaken for an object.
+    """
     lab = lab_pixels(view.reshape(-1, 3)).reshape(view.shape)
+    if flatten_mm is not None and valid.any():
+        k = max(int(round(flatten_mm * geo.px_per_mm)), 3) | 1
+        lightness = np.where(valid, lab[..., 0], 0.0).astype(np.float32)
+        envelope = cv2.morphologyEx(lightness, cv2.MORPH_CLOSE, np.ones((1, k), np.uint8))
+        lab[..., 0] += float(np.median(envelope[valid])) - envelope
     rows = int(BACKDROP_STRIP_MM * geo.px_per_mm)
     bg_px = lab[:rows][valid[:rows]]
     if len(bg_px) < 100:
@@ -340,6 +368,150 @@ def measure_frame(
     )
 
 
+def _apex_row(
+    dist: np.ndarray, col_lo: int, col_hi: int, top_row: int, level: float, ppm: float
+) -> float | None:
+    """Sub-pixel row of the very top of a (possibly pointed) spear.
+
+    Scans down the spear's columns for the first row where at least 0.5 mm of width is
+    above the half-contrast level. Works on the raw colour distance, because the mask
+    clean-up that removes printed lines also shaves a pointed tip.
+    """
+    k = max(int(round(0.5 * ppm)), 2)
+    r0 = max(int(top_row - 4 * ppm), 1)
+    r1 = min(int(top_row + 4 * ppm), dist.shape[0] - 1)
+    strength = np.sort(dist[r0 - 1 : r1 + 1, col_lo : col_hi + 1], axis=1)[:, -k]
+    # A printed line behind the spear can cross the level by itself: the tip is the
+    # start of the run that stays above the level down to the detected stem.
+    above = strength >= level
+    start = len(above) - 1
+    if not above[start]:
+        return None
+    while start > 0 and above[start - 1]:
+        start -= 1
+    if start == 0:
+        return float(r0 - 1)
+    lo, hi = strength[start - 1], strength[start]
+    return r0 - 1 + start - 1 + float((level - lo) / (hi - lo))
+
+
+def measure_frame_tip_only(
+    view: np.ndarray,
+    valid: np.ndarray,
+    geo: ViewGeometry,
+    s: DetectionSettings,
+    color_settings: ColorSettings,
+    backdrop_ref_luma: float | None = None,
+) -> FrameMeasurement:
+    """Measure a spear whose base is below the camera's view (board v2).
+
+    The spear is the spear-wide object that rises from the bottom edge of what the
+    camera sees. Only its tip is located; the caller takes the base from the board.
+    """
+    ppm = geo.px_per_mm
+    seg = foreground(view, valid, geo, s, _FLATTEN_MM)
+    if seg is None:
+        return FrameMeasurement(False, "search region is outside the camera image")
+    lab, dist, fg = seg
+    gain = None
+    bg_bgr = backdrop_strip_pixels(view, valid, geo)
+    if backdrop_ref_luma is not None and len(bg_bgr) >= 100:
+        luma_now = float(np.mean(np.median(bg_bgr, axis=0)))
+        gain = backdrop_ref_luma / luma_now if luma_now > 0 else None
+
+    k_open = max(int(round(1.5 * ppm)), 1) | 1  # removes printed scale lines behind the spear
+    opened = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((k_open, k_open), np.uint8))
+    kx = max(int(round(s.glare_close_mm * ppm)), 1) | 1
+    closed = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((k_open, kx), np.uint8))
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats(closed, connectivity=8)
+
+    if not valid.any():
+        return FrameMeasurement(False, "search region is outside the camera image")
+    # A spear is a spear-wide run of columns that is solid in the band just above the
+    # bottom of what the camera sees. Looking only at that band keeps a spear apart
+    # from anything it passes in front of higher up (a calibration marker).
+    rows_idx = np.arange(geo.height)[:, None]
+    col_bottom = np.where(valid.any(axis=0), geo.height - 1 - np.argmax(valid[::-1], axis=0), -1)
+    band = max(int(round(s.min_visible_tip_mm * ppm)), 2)
+    edge = max(int(round(2.0 * ppm)), 1)  # rows right at the image edge are unreliable
+    in_band = (rows_idx <= col_bottom - edge) & (rows_idx > col_bottom - edge - band)
+    filled = (closed.astype(bool) & in_band).sum(axis=0) >= 0.8 * band
+    filled &= col_bottom >= edge + band
+    candidates = [
+        (lo, hi)
+        for lo, hi in _runs(filled)
+        if s.min_width_mm * ppm <= hi - lo + 1 <= 1.5 * s.max_width_mm * ppm
+    ]
+    if not candidates:
+        return FrameMeasurement(False, "no spear rising from the bottom of the view")
+    center_x = (geo.width - 1) / 2  # the slot: prefer the spear nearest to it
+    run_lo, run_hi = min(candidates, key=lambda r: abs((r[0] + r[1]) / 2 - center_x))
+    # Tight, so a marker beside or behind the spear is not taken as part of it.
+    margin = max(int(round(0.75 * ppm)), 1)
+    strip_lo, strip_hi = max(run_lo - margin, 0), min(run_hi + margin, geo.width - 1)
+    bottom = int(col_bottom[run_lo : run_hi + 1].min())
+    _count, strip_labels = cv2.connectedComponents(
+        np.ascontiguousarray(closed[:, strip_lo : strip_hi + 1]), connectivity=8
+    )
+    seed = strip_labels[bottom - edge - band + 1 : bottom - edge + 1]
+    seed = seed[:, run_lo - strip_lo : run_hi - strip_lo + 1]
+    seed_ids = seed[seed > 0]
+    if len(seed_ids) == 0:
+        return FrameMeasurement(False, "no spear rising from the bottom of the view")
+    comp = np.zeros(closed.shape, bool)
+    comp[:, strip_lo : strip_hi + 1] = strip_labels == np.bincount(seed_ids).argmax()
+
+    top_row = int(np.flatnonzero(comp.any(axis=1))[0])
+    # Dark beside the tip, outside the spear's own columns: the tip is against a marker
+    # (or another dark object) and cannot be told apart from it.
+    side = max(int(round(3.0 * ppm)), 1)
+    tip_rows = slice(top_row, min(top_row + side, geo.height))
+    flanks = [
+        closed[tip_rows, max(strip_lo - side, 0) : strip_lo],
+        closed[tip_rows, strip_hi + 1 : strip_hi + 1 + side],
+    ]
+    tip_obscured = any(f.size > 0 and f.mean() > 0.4 for f in flanks)
+    stem = slice(int(top_row + 5 * ppm), int(bottom - 1 * ppm))
+    row_widths = comp[stem].sum(axis=1)
+    if len(row_widths) == 0 or row_widths.max() == 0:
+        return FrameMeasurement(False, "visible stem too short", candidates=len(candidates))
+    width_px = float(np.median(row_widths[row_widths > 0]))
+    stem_cols = np.flatnonzero(comp[stem].any(axis=0))
+    center_col = int(round((stem_cols[0] + stem_cols[-1]) / 2))
+    q = max(int(0.25 * width_px), 1)
+    central = range(max(center_col - q, 0), min(center_col + q + 1, geo.width))
+
+    stem_mask = np.zeros_like(comp)
+    stem_mask[stem, central.start : central.stop] = comp[stem, central.start : central.stop]
+    stem_contrast = float(np.median(dist[stem_mask])) if stem_mask.any() else 0.0
+    tip_row = _apex_row(dist, stem_cols[0], stem_cols[-1], top_row, 0.5 * stem_contrast, ppm)
+    if tip_row is None:
+        return FrameMeasurement(False, "tip edge not found", candidates=len(candidates))
+    contours, _ = cv2.findContours(
+        comp.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    return FrameMeasurement(
+        found=True,
+        x_mm=geo.x_mm(center_col),
+        tip_y_mm=geo.y_mm(tip_row),
+        junction_y_mm=None,
+        junction_cue="base below the view",
+        width_mm=width_px / ppm,
+        color_stats=spear_color_stats(_apply_gain(view[stem_mask], gain), color_settings),
+        lighting_gain=gain,
+        candidates=len(candidates),
+        contour=max(contours, key=cv2.contourArea) if contours else None,
+        tip_obscured=tip_obscured,
+    )
+
+
+def _runs(flags: np.ndarray) -> list[tuple[int, int]]:
+    """(first, last) index of every run of True values."""
+    change = np.diff(np.concatenate(([False], flags, [False])).astype(np.int8))
+    starts, ends = np.flatnonzero(change == 1), np.flatnonzero(change == -1) - 1
+    return [(int(a), int(b)) for a, b in zip(starts, ends, strict=True)]
+
+
 # ------------------------------------------------------------ burst analysis
 
 
@@ -353,6 +525,9 @@ class SpearAnalysis:
     base_source: str = ""  # "joint (neck)", "joint (colour)", "37 mm datum"
     tip_y_mm: float | None = None
     x_mm: float | None = None
+    # Spear centre minus slot centre (+ = right). A guide for picking: the spear is
+    # measured wherever it stands in the view. None when the board has no slot.
+    slot_offset_mm: float | None = None
     uncertainty_terms: dict[str, float] = field(default_factory=dict)
     timings_ms: dict[str, float] = field(default_factory=dict)
     geometry: ViewGeometry | None = None
@@ -410,6 +585,8 @@ def analyze_burst(
         return _unknown("no frames captured")
     if cal.homography is None or not cal.px_per_mm_at_spear:
         return _unknown("calibration missing or invalid")
+    spec = cal.spec
+    measure = measure_frame if spec.slot_mm is None else measure_frame_tip_only
     h_img, w_img = frames[0].shape[:2]
     cal_problems = list(cal.problems) + cal.compatibility_problems(w_img, h_img, camera_index)
 
@@ -420,10 +597,10 @@ def analyze_burst(
     measurements = []
     for frame in frames:
         view = rectify(frame, geo, cal.homography)
-        measurements.append(measure_frame(view, valid, geo, ds, cs, ref_luma))
+        measurements.append(measure(view, valid, geo, ds, cs, ref_luma))
     timings = {"measure_total": (time.perf_counter() - t_start) * 1000}
     timings["per_frame"] = timings["measure_total"] / len(frames)
-    seg = foreground(view, valid, geo, ds)
+    seg = foreground(view, valid, geo, ds, None if spec.slot_mm is None else _FLATTEN_MM)
     debug = {
         "geometry": geo,
         "debug_view": view,
@@ -460,7 +637,7 @@ def analyze_burst(
         base_source = f"joint ({'/'.join(cues)})"
         u_base = max(float(np.ptp(joints)) / 2, edge_mm)
     else:
-        base_y = SPEAR_ZERO_Y_MM
+        base_y = spec.zero_y_mm
         base_source = "37 mm datum"
         u_base = ds.datum_uncertainty_mm
         warnings.append(
@@ -486,6 +663,20 @@ def analyze_burst(
             "at a different depth than the board, so height may be scaled"
         )
         confidence *= 0.8
+    slot_offset = None
+    if spec.slot_mm is not None:
+        if sum(m.tip_obscured for m in good) * 2 > len(good):
+            warnings.append(
+                "the tip is against a calibration marker, so the height may be wrong: "
+                "move the spear towards the slot, or take the board away"
+            )
+        offset = slot_offset = float(np.median(xs)) - spec.slot_mm[0]
+        if abs(offset) > ds.slot_tolerance_mm:
+            side = "right" if offset > 0 else "left"
+            warnings.append(
+                f"spear is {abs(offset):.1f} mm {side} of the slot centre "
+                f"(allowed {ds.slot_tolerance_mm:.1f} mm)"
+            )
     height_est = HeightEstimate(height, uncertainty, confidence, tuple(warnings))
 
     color = _classify_color(good, cal, cs)
@@ -510,6 +701,7 @@ def analyze_burst(
         base_source=base_source,
         tip_y_mm=base_y - height,
         x_mm=float(np.median(xs)),
+        slot_offset_mm=slot_offset,
         uncertainty_terms=terms,
         timings_ms=timings,
         **debug,
@@ -534,7 +726,7 @@ def draw_detection_overlay(
     if H is not None and geo is not None:
         x0, x1 = geo.x0_mm, geo.x0_mm + geo.width / geo.px_per_mm
         for dy in (-1, 1):  # junction search band
-            y = SPEAR_ZERO_Y_MM + dy * 2.0
+            y = cal.spec.zero_y_mm + dy * 2.0
             a, b = sheet_to_image(H, [[x0, y], [x1, y]])
             cv2.line(out, _pt(a), _pt(b), (160, 160, 160), 1, cv2.LINE_AA)
         last = next((m for m in reversed(analysis.frames) if m.found), None)

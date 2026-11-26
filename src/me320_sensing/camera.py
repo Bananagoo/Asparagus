@@ -63,6 +63,14 @@ class FrameSource(Protocol):
 # --------------------------------------------------------------- sources
 
 
+_ROTATIONS = {
+    0: None,
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}
+
+
 class OpenCVCamera:
     """A USB webcam through OpenCV (AVFoundation backend on macOS)."""
 
@@ -72,8 +80,14 @@ class OpenCVCamera:
         self.settings = settings
         self._cap: cv2.VideoCapture | None = None
 
+    def _rotated(self, frame: np.ndarray) -> np.ndarray:
+        code = _ROTATIONS[self.settings.rotate_deg]
+        return frame if code is None else cv2.rotate(frame, code)
+
     def open(self) -> CameraInfo:
         s = self.settings
+        if s.rotate_deg not in _ROTATIONS:
+            raise CameraError(f"rotate_deg must be 0, 90, 180 or 270, not {s.rotate_deg!r}")
         t0 = time.monotonic()
         use_avf = s.use_avfoundation and sys.platform == "darwin"
         backend = cv2.CAP_AVFOUNDATION if use_avf else cv2.CAP_ANY
@@ -101,7 +115,10 @@ class OpenCVCamera:
         warnings = []
         if (w, h) != (s.width, s.height):
             warnings.append(f"requested {s.width}x{s.height}, camera delivers {w}x{h}")
+        h, w = self._rotated(frame).shape[:2]  # report the size callers will receive
         name = f"camera {s.index} ({'AVFoundation' if use_avf else 'auto backend'})"
+        if s.rotate_deg:
+            name += f", rotated {s.rotate_deg}"
         controls = tuple(
             (label, float(cap.get(prop)))
             for label, prop in (
@@ -125,7 +142,7 @@ class OpenCVCamera:
         if self._cap is None:
             return None
         ok, frame = self._cap.read()
-        return frame if ok else None
+        return self._rotated(frame) if ok and frame is not None else None
 
     def close(self) -> None:
         if self._cap is not None:
@@ -342,18 +359,21 @@ class FrameGrabber:
         return frames
 
     def wait_until_still(
-        self, max_motion: float = 2.0, timeout_s: float = 1.0
+        self, max_motion: float = 2.0, timeout_s: float = 1.0, still_frames: int = 1
     ) -> tuple[bool, float]:
-        """Wait until two consecutive fresh frames differ by < max_motion grey levels.
+        """Wait until `still_frames` consecutive fresh frames each differ from the one
+        before by < max_motion grey levels.
 
         Returns (became_still, seconds_waited). Not becoming still is reported,
         not raised: the caller decides whether to warn or proceed.
         """
         t0 = time.monotonic()
         previous = self.burst(1, timeout_s=timeout_s)[0]
+        run = 0
         while (waited := time.monotonic() - t0) < timeout_s:
             current = self.burst(1, timeout_s=timeout_s)[0]
-            if motion_score(previous.image, current.image) < max_motion:
+            run = run + 1 if motion_score(previous.image, current.image) < max_motion else 0
+            if run >= max(1, still_frames):
                 return True, time.monotonic() - t0
             previous = current
         return False, waited

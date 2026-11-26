@@ -223,3 +223,377 @@ def test_arduino_unplug_shows_lost():
         assert wait(lambda: "LOST" in w.arduino_pill.text(), 5.0)
     finally:
         w.close()
+
+
+def test_v2_board_swatch_is_sampled_without_a_drag_dialog(monkeypatch):
+    """On the v2 sheet the black square is printed at a known place: no box to drag."""
+    from me320_sensing import calibration as calib
+    from test_calibration_v2 import camera_view
+
+    view = camera_view()
+    w = make_window(demo=False)
+    try:
+        w.cal, w.cal_image = calib.calibrate_board(view, simulated=True), view
+        assert w.cal.valid and w.cal.board == "v2"
+
+        def no_dialog(*_args, **_kwargs):
+            raise AssertionError("the drag dialog must not open for a v2 board")
+
+        monkeypatch.setattr(ui, "SwatchDialog", no_dialog)
+        w.select_swatch()
+        assert w.cal.swatch is not None
+        assert w.cal.swatch.stats.lab_median[0] < 15
+    finally:
+        w.close()
+
+
+def test_swatch_step_refuses_a_calibration_from_a_different_image_size(monkeypatch, isolated):
+    """Seen 2026-11-26: an old saved 1280x720 calibration was applied to the rotated
+    720x1280 view, so the swatch dialog enforced the wrong board's rules."""
+    import numpy as np
+
+    from me320_sensing import calibration as calib
+
+    w = make_window(demo=False)
+    try:
+        w.cal = calib.BoardCalibration(True, (), (), 1280, 720, homography=np.eye(3))
+        w.cal_image = np.full((1280, 720, 3), 200, np.uint8)
+
+        def no_dialog(*_args, **_kwargs):
+            raise AssertionError("the swatch dialog must not open on a stale calibration")
+
+        monkeypatch.setattr(ui, "SwatchDialog", no_dialog)
+        w.select_swatch()
+        assert w.cal.swatch is None
+        assert any("Calibrate the board" in str(args) for args in isolated)
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ one-click detect and harvest
+
+
+def harvest_window():
+    """Demo window, calibrated, with the SIMULATED Arduino connected."""
+    w = connected_demo_window()
+    w.use_demo_calibration()
+    assert wait(lambda: not w.busy and w.cal is not None and w.cal.missing_steps == [])
+    w.connect_arduino(ui.SIMULATED_PORT)
+    assert wait(lambda: w.link.connected)
+    return w
+
+
+def firmware_of(w):
+    return w.link._ser.firmware
+
+
+def test_calibration_is_never_loaded_or_saved_automatically(tmp_path):
+    saved = tmp_path / "calibration_data" / "board_calibration.json"
+    saved.parent.mkdir()
+    saved.write_text("{}")  # a stale file from an earlier session
+    w = make_window(demo=False)
+    try:
+        assert w.cal is None  # not loaded at start-up
+        assert saved.read_text() == "{}"
+    finally:
+        w.close()
+
+
+def test_detect_lights_leds_and_shows_height_and_colour():
+    w = harvest_window()
+    try:
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        assert wait(lambda: firmware_of(w).leds == ("G", "G"))
+        assert "92" in w.height_label.text() and "over 80" in w.height_label.text()
+        assert "BLACK" in w.color_label.text()
+        assert firmware_of(w).moves == []  # harvesting was not enabled
+    finally:
+        w.close()
+
+
+def test_short_spear_lights_red_and_is_not_harvested():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("black-short")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        assert wait(lambda: firmware_of(w).leds == ("R", "G"))
+        wait(lambda: False, 0.3)
+        assert firmware_of(w).moves == []
+    finally:
+        w.close()
+
+
+def test_one_click_harvests_a_valid_spear_and_returns_to_rest():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}  # at rest on enabling
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
+        assert firmware_of(w).leds == ("G", "G")
+        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
+        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}
+    finally:
+        w.close()
+
+
+def test_reanalysing_a_burst_never_moves_the_arm():
+    w = harvest_window()
+    try:
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w.reanalyze()
+        assert wait(lambda: not w.busy)
+        wait(lambda: False, 0.3)
+        assert firmware_of(w).moves == []
+    finally:
+        w.close()
+
+
+def test_harvest_cannot_be_enabled_without_an_arduino(isolated):
+    w = connected_demo_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: not w.harvest_enabled.isChecked())
+        assert any("Arduino" in str(args) for args in isolated)
+    finally:
+        w.close()
+
+
+def test_pick_timings_can_be_tuned_live_from_the_parameters_panel():
+    w = make_window()
+    try:
+        form = w.params_panel.forms["Harvest (arm)"]
+        form._editors["settle_after_close_s"].setValue(2.0)
+        form._editors["swing_spear_deg"].setValue(96)
+        assert w.settings.harvest.settle_after_close_s == 2.0
+        assert w.settings.harvest.swing_spear_deg == 96
+    finally:
+        w.close()
+
+
+def _run_files(tmp_path):
+    return sorted((tmp_path / "logs" / "runs").glob("*/run.json"))
+
+
+def test_a_run_times_and_saves_a_harvested_spear_and_resets_for_the_next(tmp_path):
+    import json
+
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.start_run()
+        assert w.run.active and not w.start_run_button.isEnabled()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        rec = w.run.records[0]
+        assert rec.outcome == "harvested" and rec.colour == "BLACK"
+        assert 85 < rec.height_mm < 100 and rec.pick_s is not None
+        # Screen is ready for the next spear; the collected one is in the table.
+        assert w.decision_label.text() == "READY"
+        assert w.last_analysis is None
+        assert w.run_table.rowCount() == 1
+        assert "harvested" in w.last_label.text()
+        w.stop_run()
+        assert not w.run.active and w.start_run_button.isEnabled()
+        (path,) = _run_files(tmp_path)
+        data = json.loads(path.read_text())
+        assert data["finished"] is True and data["harvested"] == 1
+        assert data["duration_s"] > 0
+    finally:
+        w.close()
+
+
+def test_a_rejected_spear_is_recorded_and_stays_on_screen():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("black-short")
+        wait(lambda: False, 0.2)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1)
+        assert w.run.records[0].outcome == "rejected"
+        assert w.run.records[0].height_ok is False
+        assert "not over 80" in w.height_label.text()
+    finally:
+        w.close()
+
+
+def test_detections_outside_a_run_are_not_saved_as_a_run(tmp_path):
+    w = harvest_window()
+    try:
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        assert w.run is None and _run_files(tmp_path) == []
+        assert not w.stop_run_button.isEnabled()
+    finally:
+        w.close()
+
+
+def test_the_run_timer_counts_while_running_and_freezes_on_stop():
+    w = make_window()
+    try:
+        w.start_run()
+        assert wait(lambda: w.run_timer_label.text() not in ("00:00.0", ""), 3.0)
+        w.stop_run()
+        frozen = w.run_timer_label.text()
+        wait(lambda: False, 0.3)
+        assert w.run_timer_label.text() == frozen
+    finally:
+        w.close()
+
+
+# ------------------------------------------------------------ main screen layout
+
+
+def test_main_screen_has_three_tabs_and_an_always_on_camera_view():
+    w = connected_demo_window()
+    try:
+        names = [w.tabs.tabText(i) for i in range(w.tabs.count())]
+        assert len(names) == 3
+        assert "Calibration" in names[0] and "Testing" in names[1] and "Run" in names[2]
+        assert not w._debug_visible()
+        assert wait(lambda: w.live_view._image is not None, 3.0)  # no debug panels needed
+    finally:
+        w.close()
+
+
+def test_calibration_tab_shows_a_tick_once_all_steps_are_done():
+    w = connected_demo_window()
+    try:
+        assert "✓" not in w.tabs.tabText(0)
+        w.use_demo_calibration()
+        assert wait(lambda: not w.busy and "✓" in w.tabs.tabText(0))
+    finally:
+        w.close()
+
+
+def test_testing_tab_detect_never_moves_the_arm():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.test_button.click()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        assert wait(lambda: firmware_of(w).leds == ("G", "G"))
+        wait(lambda: False, 0.3)
+        assert firmware_of(w).moves == []
+        assert "92" in w.height_label.text()
+    finally:
+        w.close()
+
+
+def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
+    w = harvest_window()
+    try:
+        assert not w.jog_buttons["swing_spear_deg"].isEnabled()
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        assert wait(lambda: w.jog_buttons["swing_spear_deg"].isEnabled())
+        w.jog_buttons["swing_spear_deg"].click()
+        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 10} and not w.picking)
+        w.jog_buttons["grip_closed_deg"].click()
+        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 172} and not w.picking)
+    finally:
+        w.close()
+
+
+def test_arduino_can_be_connected_from_the_main_screen():
+    w = make_window()
+    try:
+        w.connect_arduino_button.click()
+        assert wait(lambda: w.link.connected)
+        # The status label is updated on the GUI thread just after the link comes up.
+        assert wait(lambda: "SIMULATED" in w.arduino_pill.text(), 3.0)
+    finally:
+        w.close()
+
+
+def test_space_bar_cannot_press_whichever_button_has_focus():
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QPushButton
+
+    w = make_window()
+    try:
+        buttons = w.centralWidget().findChildren(QPushButton)
+        assert len(buttons) > 8
+        assert all(b.focusPolicy() == Qt.FocusPolicy.NoFocus for b in buttons)
+    finally:
+        w.close()
+
+
+# ------------------------------------------------------------ steadiness gate
+
+
+def _never_still(w, monkeypatch):
+    monkeypatch.setattr(w.grabber, "wait_until_still", lambda *a, **k: (False, 1.0))
+
+
+def test_an_unsteady_camera_blocks_judging_leds_and_picking(monkeypatch):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        _never_still(w, monkeypatch)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: not w.busy and w.decision_label.text() == "NOT STEADY")
+        wait(lambda: False, 0.3)
+        assert w.last_analysis is None
+        assert firmware_of(w).leds == ("OFF", "OFF") and firmware_of(w).moves == []
+        assert w.run.records == []
+        assert "Override" in w.warning_label.text()
+    finally:
+        w.close()
+
+
+def test_the_override_lets_an_unsteady_camera_judge_and_pick_with_a_warning(monkeypatch):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        _never_still(w, monkeypatch)
+        w.steady_override.setChecked(True)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        assert w.run.records[0].outcome == "harvested"
+        assert len(firmware_of(w).moves) == 5
+    finally:
+        w.close()
+
+
+def test_steadiness_is_shown_live_and_the_override_starts_off():
+    w = connected_demo_window()
+    try:
+        assert not w.steady_override.isChecked()
+        assert wait(lambda: "Steady" in w.steady_label.text(), 3.0)
+    finally:
+        w.close()

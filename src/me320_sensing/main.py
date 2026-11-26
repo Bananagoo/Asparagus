@@ -17,6 +17,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--camera", type=int, default=None, help="camera index (default: saved setting, else 0)"
     )
     parser.add_argument(
+        "--rotate",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=None,
+        help="rotate every camera frame clockwise by this many degrees (default: saved setting)",
+    )
+    parser.add_argument(
         "--probe-camera",
         action="store_true",
         help="open the camera, report resolution / open time / measured FPS, then exit",
@@ -43,13 +50,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def probe_camera(index: int, seconds: float = 3.0, save: str | None = None) -> int:
+def probe_camera(
+    index: int, seconds: float = 3.0, save: str | None = None, rotate_deg: int = 0
+) -> int:
     """`seconds` of warm-up also lets auto-exposure settle before the burst."""
     import cv2
 
     from me320_sensing.camera import CameraError, FrameGrabber, OpenCVCamera
 
-    grabber = FrameGrabber(OpenCVCamera(CameraSettings(index=index)))
+    grabber = FrameGrabber(OpenCVCamera(CameraSettings(index=index, rotate_deg=rotate_deg)))
     try:
         info = grabber.start()
     except CameraError as exc:
@@ -167,12 +176,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.calibrate_image:
         return calibrate_image(args.calibrate_image)
     if args.probe_camera:
-        return probe_camera(args.camera or 0, save=args.save)
+        return probe_camera(args.camera or 0, save=args.save, rotate_deg=args.rotate or 0)
     if args.export_demo:
         return export_demo(args.export_demo)
     from me320_sensing.ui import run_gui
 
-    return run_gui(demo_mode=args.demo, camera_index=args.camera)
+    return run_gui(demo_mode=args.demo, camera_index=args.camera, rotate_deg=args.rotate)
 
 
 if __name__ == "__main__":

@@ -14,10 +14,15 @@ static const char* const STATUS_STATES[] = {"IDLE", "UNCALIBRATED", "CALIBRATED"
 static const char* const COLORS[] = {"BLACK", "NON_BLACK", "UNKNOWN"};
 static const char* const COLOR_LCD[] = {"BLACK", "NON-BLK", "UNKNOWN"};
 static const char* const DECISIONS[] = {"ELIGIBLE", "REJECT", "UNKNOWN"};
+const char* const PROTO_LED_NAMES[] = {"OFF", "R", "G", "B"};
+const char* const PROTO_SERVO_NAMES[] = {"SWING", "GRIP"};
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-void proto_init(ProtoState* state) { state->lastSeq = 0; }
+void proto_init(ProtoState* state) {
+  state->lastSeq = 0;
+  state->enabled = false;
+}
 
 void reader_init(LineReader* reader) {
   reader->len = 0;
@@ -31,6 +36,8 @@ static void clear(ProtoResult* out) {
   out->action = ACT_NONE;
   out->lcd1[0] = '\0';
   out->lcd2[0] = '\0';
+  out->info[0] = '\0';
+  out->arg1 = out->arg2 = out->arg3 = 0;
 }
 
 static void reply_error(ProtoResult* out, unsigned long seq, const char* code) {
@@ -54,6 +61,16 @@ static bool all_digits(const char* s, size_t min_len, size_t max_len) {
   if (n < min_len || n > max_len) return false;
   for (size_t i = 0; i < n; i++)
     if (!is_digit(s[i])) return false;
+  return true;
+}
+
+// Decimal number of 1..max_digits digits with no leading zero (except "0"), <= max.
+static bool parse_small(const char* s, size_t max_digits, int max, int* value) {
+  if (!all_digits(s, 1, max_digits) || (s[0] == '0' && s[1] != '\0')) return false;
+  int v = 0;
+  for (const char* p = s; *p; p++) v = v * 10 + (*p - '0');
+  if (v > max) return false;
+  *value = v;
   return true;
 }
 
@@ -129,6 +146,7 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
       reply_error(out, 0, "BAD_VERSION");
     } else {
       state->lastSeq = 0;  // new laptop session
+      state->enabled = false;  // servos must be enabled again, on purpose
       snprintf(out->reply, PROTO_LINE_MAX, "READY,%d", PROTO_VERSION);
       show(out, "LAPTOP LINKED", "WAITING RESULT");
     }
@@ -137,10 +155,14 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
 
   int expected;
   if (strcmp(cmd, "PING") == 0 || strcmp(cmd, "DISPLAY_TEST") == 0 ||
-      strcmp(cmd, "HARVEST") == 0) {
+      strcmp(cmd, "HARVEST") == 0 || strcmp(cmd, "STOP") == 0) {
     expected = 2;
-  } else if (strcmp(cmd, "STATUS") == 0) {
+  } else if (strcmp(cmd, "STATUS") == 0 || strcmp(cmd, "ENABLE") == 0) {
     expected = 3;
+  } else if (strcmp(cmd, "LEDS") == 0) {
+    expected = 4;
+  } else if (strcmp(cmd, "SERVO") == 0) {
+    expected = 5;
   } else if (strcmp(cmd, "RESULT") == 0) {
     expected = 6;
   } else {
@@ -170,6 +192,29 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
     }
   }
 
+  int a1 = 0, a2 = 0, a3 = 0;
+  if (strcmp(cmd, "LEDS") == 0) {
+    a1 = index_in(tok[2], PROTO_LED_NAMES, COUNT(PROTO_LED_NAMES));
+    a2 = index_in(tok[3], PROTO_LED_NAMES, COUNT(PROTO_LED_NAMES));
+    if (a1 < 0 || a2 < 0) {
+      reply_error(out, seq, "BAD_FIELD");
+      return;
+    }
+  }
+  if (strcmp(cmd, "ENABLE") == 0 && !parse_small(tok[2], 1, 1, &a1)) {
+    reply_error(out, seq, "BAD_FIELD");
+    return;
+  }
+  if (strcmp(cmd, "SERVO") == 0) {
+    a1 = index_in(tok[2], PROTO_SERVO_NAMES, COUNT(PROTO_SERVO_NAMES));
+    if (a1 < 0 || !parse_small(tok[3], 3, SERVO_MAX_DEG, &a2) ||
+        !parse_small(tok[4], 2, SERVO_MAX_MS_PER_DEG, &a3) ||
+        (a1 == SERVO_GRIP && a2 < GRIP_MIN_DEG)) {
+      reply_error(out, seq, "BAD_FIELD");
+      return;
+    }
+  }
+
   // Sequence rules: same number again = duplicate (acknowledged, not re-applied).
   if (seq == state->lastSeq) {
     reply_ack(out, seq, "DUP");
@@ -186,6 +231,27 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
       return;
     }
     out->action = ACT_HARVEST_REQUEST;  // future hardware; firmware decides the reply
+  } else if (strcmp(cmd, "LEDS") == 0) {
+    out->action = ACT_LEDS;
+    snprintf(out->info, PROTO_LINE_MAX, "leds:%s,%s", PROTO_LED_NAMES[a1], PROTO_LED_NAMES[a2]);
+  } else if (strcmp(cmd, "ENABLE") == 0) {
+    if (a1 == 1 && !actuatorsEnabled) {  // firmware built without servo hardware
+      reply_error(out, seq, "ACTUATORS_DISABLED");
+      return;
+    }
+    state->enabled = a1 == 1;
+    out->action = ACT_ENABLE;
+    snprintf(out->info, PROTO_LINE_MAX, "actuators:%s", a1 == 1 ? "ON" : "OFF");
+  } else if (strcmp(cmd, "SERVO") == 0) {
+    if (!actuatorsEnabled || !state->enabled) {
+      reply_error(out, seq, "ACTUATORS_DISABLED");
+      return;
+    }
+    out->action = ACT_SERVO;
+    snprintf(out->info, PROTO_LINE_MAX, "servo:%s,%d,MOVING", PROTO_SERVO_NAMES[a1], a2);
+  } else if (strcmp(cmd, "STOP") == 0) {
+    out->action = ACT_STOP;
+    snprintf(out->info, PROTO_LINE_MAX, "servo:STOP");
   } else if (strcmp(cmd, "DISPLAY_TEST") == 0) {
     show(out, "ME320 LCD TEST", "0123456789ABCDEF");
   } else if (strcmp(cmd, "STATUS") == 0) {
@@ -198,6 +264,9 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
     snprintf(l2, sizeof(l2), "%s c%s", DECISIONS[decision], tok[5]);
     show(out, l1, l2);
   }
+  out->arg1 = a1;
+  out->arg2 = a2;
+  out->arg3 = a3;
   state->lastSeq = seq;
   if (out->action != ACT_HARVEST_REQUEST) reply_ack(out, seq, "OK");
 }

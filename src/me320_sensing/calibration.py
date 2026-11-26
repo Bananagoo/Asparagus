@@ -5,9 +5,14 @@ Three vertical coordinate systems appear in this project; keep them apart:
 * table z   - mm above the tabletop, increasing upward. The cut edge (y = 265) is z = 0.
 * spear h   - mm above the removable-spear base junction (y = 228, z = 37).
 
-The homography H maps sheet mm (x, y) -> image pixels (u, v). It is fitted to all
-16 outer marker corners (4 markers x 4 corners), and its reprojection residual is
-the quality measure. H is only exact *on the board plane*; see LIMITATIONS.
+The homography H maps sheet mm (x, y) -> image pixels (u, v). It is fitted to every
+outer corner of the markers in view, and its reprojection residual is the quality
+measure. H is only exact *on the board plane*; see LIMITATIONS.
+
+Two boards are understood (see boards.py): v1 (IDs 0-3, all four required) and v2
+(IDs 10-15, any four with one on each side of the slot). The board is recognised from
+its marker IDs. The module-level height helpers below are for v1; board-aware code
+should use `BoardCalibration.spec`.
 """
 
 from __future__ import annotations
@@ -20,14 +25,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from me320_sensing.boards import BOARDS, V1, BoardSpec, board_for_ids
 from me320_sensing.color import PatchStats, patch_stats
 from me320_sensing.config import (
-    ARUCO_MARKER_SIZE_MM,
     ARUCO_MARKERS_MM,
     HARVEST_THRESHOLD_MM,
-    MAX_REFERENCE_Y_MM,
     SHEET_CUT_Y_MM,
-    SHEET_WIDTH_MM,
     SPEAR_ZERO_Y_MM,
     CalibrationSettings,
 )
@@ -44,10 +47,6 @@ LIMITATIONS: tuple[str, ...] = (
     "verify the 50 mm print-check bar with a ruler.",
 )
 
-# Blank paper used to record the lighting level at calibration time (sheet mm).
-_PAPER_SAMPLE_MM = (60.0, 33.0, 150.0, 52.0)  # x0, y0, x1, y1
-
-
 # ------------------------------------------------------------ coordinates
 
 
@@ -57,11 +56,10 @@ def marker_corners_mm(marker_id: int) -> np.ndarray:
     Order is top-left, top-right, bottom-right, bottom-left: the same order in
     which OpenCV's ArUco detector returns corners for an upright marker.
     """
-    if marker_id not in ARUCO_MARKERS_MM:
-        raise KeyError(f"marker {marker_id} is not on the calibration board")
-    x, y = ARUCO_MARKERS_MM[marker_id]
-    s = ARUCO_MARKER_SIZE_MM
-    return np.array([[x, y], [x + s, y], [x + s, y + s], [x, y + s]], dtype=np.float64)
+    for spec in BOARDS.values():
+        if marker_id in spec.markers_mm:
+            return spec.marker_corners(marker_id)
+    raise KeyError(f"marker {marker_id} is not on the calibration board")
 
 
 def sheet_y_to_table_z(y_mm: float) -> float:
@@ -121,21 +119,36 @@ def _detector() -> cv2.aruco.ArucoDetector:
     return cv2.aruco.ArucoDetector(dictionary, params)
 
 
-def detect_markers(image: np.ndarray) -> MarkerDetection:
+def _detect_raw(image: np.ndarray) -> list[tuple[int, np.ndarray]]:
+    """Every marker found, as (id, corners), before deciding which board it belongs to."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     corners, ids, _rejected = _detector().detectMarkers(gray)
+    ids = [] if ids is None else ids.ravel()
+    return [(int(i), c.reshape(4, 2).astype(np.float64)) for c, i in zip(corners, ids, strict=True)]
+
+
+def _group_markers(raw: list[tuple[int, np.ndarray]], board: BoardSpec) -> MarkerDetection:
     found: dict[int, np.ndarray] = {}
     duplicates: set[int] = set()
     unexpected: set[int] = set()
-    for c, marker_id in zip(corners, [] if ids is None else ids.ravel(), strict=True):
-        i = int(marker_id)
-        if i not in ARUCO_MARKERS_MM:
+    for i, c in raw:
+        if i not in board.markers_mm:
             unexpected.add(i)
         elif i in found:
             duplicates.add(i)
         else:
-            found[i] = c.reshape(4, 2).astype(np.float64)
+            found[i] = c
     return MarkerDetection(found, tuple(sorted(duplicates)), tuple(sorted(unexpected)))
+
+
+def detect_markers(image: np.ndarray, board: BoardSpec = V1) -> MarkerDetection:
+    return _group_markers(_detect_raw(image), board)
+
+
+def any_board_markers(image: np.ndarray) -> list[int]:
+    """IDs of markers from any known board (used to check a board has been removed)."""
+    known = {i for spec in BOARDS.values() for i in spec.markers_mm}
+    return sorted({i for i, _ in _detect_raw(image) if i in known})
 
 
 def fit_board_homography(
@@ -189,6 +202,11 @@ class BoardCalibration:
     backdrop_reference: PatchStats | None = None
     lens_intrinsics: None = None  # reserved: V1 has no intrinsic calibration
     limitations: tuple[str, ...] = LIMITATIONS
+    board: str = "v1"  # which board this was fitted to (a key of boards.BOARDS)
+
+    @property
+    def spec(self) -> BoardSpec:
+        return BOARDS[self.board]
 
     @property
     def reprojection_rms_mm(self) -> float | None:
@@ -262,11 +280,12 @@ class BoardCalibration:
             else self.backdrop_reference.to_dict(),
             "lens_intrinsics": None,
             "board": {
+                "name": self.board,
                 "aruco_dictionary": "DICT_4X4_50",
-                "marker_size_mm": ARUCO_MARKER_SIZE_MM,
-                "markers_top_left_mm": {str(k): list(v) for k, v in ARUCO_MARKERS_MM.items()},
-                "sheet_cut_y_mm": SHEET_CUT_Y_MM,
-                "spear_zero_y_mm": SPEAR_ZERO_Y_MM,
+                "marker_size_mm": self.spec.marker_size_mm,
+                "markers_top_left_mm": {str(k): list(v) for k, v in self.spec.markers_mm.items()},
+                "sheet_cut_y_mm": self.spec.cut_y_mm,
+                "spear_zero_y_mm": self.spec.zero_y_mm,
             },
             "limitations": list(self.limitations),
         }
@@ -300,7 +319,13 @@ class BoardCalibration:
             )
         paper = d.get("paper_stats")
         backdrop = d.get("backdrop_reference")
+        board = (d.get("board") or {}).get("name", "v1")  # files from before v2 are v1
+        if board not in BOARDS:
+            valid = False
+            problems.append(f"stored calibration is for unknown board {board!r}: recalibrate")
+            board = "v1"
         return cls(
+            board=board,
             valid=valid,
             problems=tuple(problems),
             warnings=tuple(d.get("warnings", [])),
@@ -357,7 +382,9 @@ def calibrate_board(
     """Detect the board and fit H. Always returns a record; check `.valid`/`.problems`."""
     s = settings or CalibrationSettings()
     h_img, w_img = image.shape[:2]
-    det = detect_markers(image)
+    raw = _detect_raw(image)
+    board = board_for_ids(i for i, _ in raw)
+    det = _group_markers(raw, board)
     problems: list[str] = []
     warnings: list[str] = []
 
@@ -365,9 +392,14 @@ def calibrate_board(
         warnings.append(f"ignored marker IDs not on this board: {list(det.unexpected_ids)}")
     if det.duplicate_ids:
         problems.append(f"marker ID(s) {list(det.duplicate_ids)} seen more than once (ambiguous)")
-    missing = [i for i in REQUIRED_IDS if i not in det.corners]
-    if missing:
-        problems.append(f"missing marker ID(s) {missing}: all of 0-3 must be fully visible")
+    missing = board.marker_problems(det.corners)
+    problems.extend(missing)
+    if not missing and len(det.corners) < len(board.markers_mm):
+        hidden = sorted(set(board.markers_mm) - set(det.corners))
+        warnings.append(
+            f"only {len(det.corners)} of {len(board.markers_mm)} markers visible "
+            f"(ID(s) {hidden} hidden): usable, but re-aim for all of them if you can"
+        )
     for i, c in det.corners.items():
         side = float(np.mean(np.linalg.norm(np.roll(c, -1, axis=0) - c, axis=1)))
         if side < s.min_marker_side_px:
@@ -384,6 +416,7 @@ def calibrate_board(
         simulated=simulated,
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         marker_corners_px=det.corners,
+        board=board.name,
     )
     if missing:
         return BoardCalibration(False, tuple(problems), tuple(warnings), **common)
@@ -395,16 +428,20 @@ def calibrate_board(
 
     rms = float(np.sqrt(np.mean(residuals**2)))
     worst = float(np.max(residuals))
-    if rms > s.max_reprojection_rms_px:
+    scale = local_px_per_mm(homography, *board.scale_probe_mm)
+    rms_limit = max(s.max_reprojection_rms_px, s.max_reprojection_rms_mm * scale)
+    worst_limit = max(s.max_reprojection_max_px, s.max_reprojection_max_mm * scale)
+    if rms > rms_limit:
         problems.append(
-            f"reprojection RMS {rms:.2f} px > {s.max_reprojection_rms_px} px "
+            f"reprojection RMS {rms:.2f} px ({rms / scale:.2f} mm) > {rms_limit:.2f} px "
             "(board bent, wrong board, or blurred image)"
         )
-    if worst > s.max_reprojection_max_px:
-        problems.append(f"worst corner error {worst:.2f} px > {s.max_reprojection_max_px} px")
+    if worst > worst_limit:
+        problems.append(
+            f"worst corner error {worst:.2f} px ({worst / scale:.2f} mm) > {worst_limit:.2f} px"
+        )
 
-    scale = local_px_per_mm(homography, SHEET_WIDTH_MM / 2, spear_height_to_sheet_y(40.0))
-    paper_px = _polygon_pixels(image, sheet_to_image(homography, _rect_mm(*_PAPER_SAMPLE_MM)))
+    paper_px = _polygon_pixels(image, sheet_to_image(homography, _rect_mm(*board.paper_sample_mm)))
     paper = patch_stats(paper_px) if len(paper_px) else None
     if paper is not None and paper.saturated_fraction > 0.05:
         warnings.append("paper is overexposed (clipped highlights): reduce light or exposure")
@@ -445,20 +482,21 @@ def select_swatch(
         return None, [f"selection too small ({w * h} px < {s.swatch_min_pixels} px)"]
 
     problems = []
+    board = cal.spec
     corners_mm = image_to_sheet(cal.homography, _rect_mm(x, y, x + w, y + h))
-    if np.any(corners_mm[:, 1] >= MAX_REFERENCE_Y_MM):
-        problems.append("selection must be entirely above the 100 mm reference line")
+    if np.any(corners_mm[:, 1] >= board.swatch_max_y_mm):
+        problems.append(board.swatch_region_problem)
     if (
         np.any(corners_mm[:, 0] < 0)
-        or np.any(corners_mm[:, 0] > SHEET_WIDTH_MM)
+        or np.any(corners_mm[:, 0] > board.sheet_width_mm)
         or np.any(corners_mm[:, 1] < 0)
     ):
         problems.append("selection must be on the board")
     m = s.swatch_marker_margin_mm
     sx0, sy0 = corners_mm.min(axis=0)
     sx1, sy1 = corners_mm.max(axis=0)
-    for i, (mx, my) in ARUCO_MARKERS_MM.items():
-        size = ARUCO_MARKER_SIZE_MM
+    for i, (mx, my) in board.markers_mm.items():
+        size = board.marker_size_mm
         if sx0 < mx + size + m and sx1 > mx - m and sy0 < my + size + m and sy1 > my - m:
             problems.append(f"selection overlaps marker {i} or its white border")
     if problems:
@@ -486,6 +524,29 @@ def select_swatch(
     return SwatchSample((x, y, w, h), roi_mm, stats), []
 
 
+def auto_select_swatch(
+    cal: BoardCalibration, image: np.ndarray, settings: CalibrationSettings | None = None
+) -> tuple[SwatchSample | None, list[str]]:
+    """Sample the board's printed black square without the operator dragging a box.
+
+    Only boards that print the square at a known place (v2) support this.
+    """
+    rect = cal.spec.swatch_rect_mm
+    if rect is None:
+        return None, [f"board {cal.board} has no printed black square: drag a box instead"]
+    if not cal.valid or cal.homography is None:
+        return None, ["calibrate the board before selecting the swatch"]
+    x0, y0, x1, y1 = rect
+    inset = 3.0  # stay off the square's edges, where blur mixes in paper
+    quad = sheet_to_image(cal.homography, _rect_mm(x0 + inset, y0 + inset, x1 - inset, y1 - inset))
+    cx, cy = quad.mean(axis=0)
+    # Largest upright box centred on the square that stays inside the (rotated) quad.
+    half_w = float(np.abs(quad[:, 0] - cx).min())
+    half_h = float(np.abs(quad[:, 1] - cy).min())
+    roi = (round(cx - half_w), round(cy - half_h), int(2 * half_w), int(2 * half_h))
+    return select_swatch(cal, image, roi, settings)
+
+
 def with_swatch(cal: BoardCalibration, swatch: SwatchSample) -> BoardCalibration:
     return replace(cal, swatch=swatch)
 
@@ -495,7 +556,21 @@ def with_swatch(cal: BoardCalibration, swatch: SwatchSample) -> BoardCalibration
 _GREEN = (60, 170, 60)
 _RED = (40, 40, 220)
 _ORANGE = (0, 200, 255)
+_CYAN = (220, 200, 0)
 _LINE_COLORS = ((50, 50, 50), (200, 110, 30), (130, 140, 20))  # 0 mm, 80 mm, 100 mm
+
+
+def _reference_lines(spec: BoardSpec) -> list[tuple[str, float, tuple[int, int, int]]]:
+    """(label, sheet y, colour) of the height lines drawn over a calibrated image."""
+    if spec is V1:
+        return [
+            (label, y, color)
+            for (label, y), color in zip(REFERENCE_LINES_Y_MM.items(), _LINE_COLORS, strict=True)
+        ]
+    return [  # the 0 mm line of the smaller boards is below the camera's view
+        (f"{HARVEST_THRESHOLD_MM:.0f} mm", spec.height_to_y(HARVEST_THRESHOLD_MM), _LINE_COLORS[1]),
+        ("100 mm", spec.height_to_y(100.0), _LINE_COLORS[2]),
+    ]
 
 
 def draw_calibration_overlay(image: np.ndarray, cal: BoardCalibration) -> np.ndarray:
@@ -506,16 +581,23 @@ def draw_calibration_overlay(image: np.ndarray, cal: BoardCalibration) -> np.nda
         ((x, y),) = _int_pts(c[:1] + [0, -6])
         _label(out, f"ID {i}", (x, y), _GREEN)
     if cal.homography is not None:
-        H = cal.homography
-        board = sheet_to_image(H, _rect_mm(0, 0, SHEET_WIDTH_MM, SHEET_CUT_Y_MM))
+        H, spec = cal.homography, cal.spec
+        board = sheet_to_image(H, _rect_mm(0, 0, spec.sheet_width_mm, spec.cut_y_mm))
         cv2.polylines(out, [np.round(board).astype(np.int32)], True, (180, 180, 180), 1)
-        for (label, y_mm), color in zip(REFERENCE_LINES_Y_MM.items(), _LINE_COLORS, strict=True):
-            # Between the markers (x 42..168 mm) so the overlay never hides them.
-            a, b, text_at = _int_pts(sheet_to_image(H, [[42, y_mm], [168, y_mm], [195, y_mm]]))
+        x0, x1, x_text = spec.overlay_line_x_mm  # clear of the markers
+        for label, y_mm, color in _reference_lines(spec):
+            a, b, text_at = _int_pts(sheet_to_image(H, [[x0, y_mm], [x1, y_mm], [x_text, y_mm]]))
             cv2.line(out, a, b, color, 2, cv2.LINE_AA)
             _label(out, label, (text_at[0], text_at[1] + 4), color)
-        for i in REQUIRED_IDS:  # reprojected corners: should sit on the detected ones
-            for p in _int_pts(sheet_to_image(H, marker_corners_mm(i))):
+        if spec.slot_mm is not None:  # the column the spear has to stand in
+            centre, width = spec.slot_mm
+            for x in (centre - width / 2, centre + width / 2):
+                a, b = _int_pts(
+                    sheet_to_image(H, [[x, spec.height_to_y(50)], [x, spec.height_to_y(130)]])
+                )
+                cv2.line(out, a, b, _CYAN, 2, cv2.LINE_AA)
+        for i in spec.markers_mm:  # reprojected corners: should sit on the detected ones
+            for p in _int_pts(sheet_to_image(H, spec.marker_corners(i))):
                 cv2.circle(out, p, 3, _RED, 1, cv2.LINE_AA)
     if cal.swatch is not None:
         x, y, w, h = cal.swatch.roi_px
@@ -552,13 +634,14 @@ def _label(
 def rectify_board(
     image: np.ndarray, cal: BoardCalibration, px_per_mm: float = 3.0
 ) -> np.ndarray | None:
-    """Fronto-parallel view of the cut board (0..210 x 0..265 mm) with reference lines."""
+    """Fronto-parallel view of the cut board (sheet top to the cut edge) with reference lines."""
     if cal.homography is None:
         return None
+    spec = cal.spec
     scale = np.diag([px_per_mm, px_per_mm, 1.0])
-    size = (round(SHEET_WIDTH_MM * px_per_mm), round(SHEET_CUT_Y_MM * px_per_mm))
+    size = (round(spec.sheet_width_mm * px_per_mm), round(spec.cut_y_mm * px_per_mm))
     view = cv2.warpPerspective(image, scale @ np.linalg.inv(cal.homography), size)
-    for (_label, y_mm), color in zip(REFERENCE_LINES_Y_MM.items(), _LINE_COLORS, strict=True):
+    for _label, y_mm, color in _reference_lines(spec):
         y = round(y_mm * px_per_mm)
         cv2.line(view, (0, y), (size[0] - 1, y), color, 1)
     return view

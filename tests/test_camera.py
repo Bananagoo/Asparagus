@@ -248,3 +248,57 @@ def test_probe_camera_reports_open_error(monkeypatch, capsys):
     monkeypatch.setattr(camera.FrameGrabber, "start", lambda self: broken(None))
     assert main.probe_camera(0, seconds=0) == 1
     assert "ERROR: no camera" in capsys.readouterr().out
+
+
+# ---------------------------------------------- rotation (camera mounted on its side)
+
+
+class GradientCapture(FakeCapture):
+    """Frames whose brightness rises left to right, so a rotation is visible."""
+
+    def read(self):
+        h, w, _ = self.frame_shape
+        row = np.linspace(0, 255, w).astype(np.uint8)
+        return True, np.dstack([np.tile(row, (h, 1))] * 3)
+
+
+def test_rotation_defaults_to_none(monkeypatch):
+    _patch_capture(monkeypatch, GradientCapture())
+    cam = OpenCVCamera(CameraSettings())
+    assert cam.open().width == 1280
+    assert cam.read().shape == (720, 1280, 3)
+
+
+def test_rotating_270_turns_image_right_into_image_up(monkeypatch):
+    """The robot's camera shows world-up as image-right; 270 clockwise puts it upright."""
+    _patch_capture(monkeypatch, GradientCapture())
+    cam = OpenCVCamera(CameraSettings(rotate_deg=270))
+    info = cam.open()
+    assert (info.width, info.height) == (720, 1280)  # reported size is the rotated one
+    assert info.warnings == ()  # 1280x720 was delivered, as requested
+    frame = cam.read()
+    assert frame.shape == (1280, 720, 3)
+    assert frame[0].mean() > 250 and frame[-1].mean() < 5  # bright (right) edge is now on top
+
+
+@pytest.mark.parametrize("bad", [45, -90, 360])
+def test_unsupported_rotation_is_rejected(monkeypatch, bad):
+    _patch_capture(monkeypatch, GradientCapture())
+    with pytest.raises(CameraError, match="rotate_deg"):
+        OpenCVCamera(CameraSettings(rotate_deg=bad)).open()
+
+
+def test_wait_until_still_can_require_a_run_of_still_frames():
+    # Two identical frames, then a jump, repeating: a single still pair exists, but
+    # never three in a row. After frame 40 the image is constant.
+    def frame(i):
+        return solid(200 if i >= 40 else (0 if (i // 2) % 2 else 120))
+
+    g = FrameGrabber(GeneratedSource(frame, "runs", 200))
+    g.start()
+    try:
+        still, waited = g.wait_until_still(max_motion=2.0, timeout_s=2.0, still_frames=3)
+        assert still
+        assert g.latest().index >= 42  # could not have passed during the wobble
+    finally:
+        g.stop()

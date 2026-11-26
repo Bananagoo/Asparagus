@@ -200,6 +200,7 @@ class ParametersPanel(QWidget):
             "Detection (experimental)": SettingsForm(settings.detection),
             "Colour": SettingsForm(settings.color),
             "Decision": SettingsForm(settings.decision),
+            "Harvest (arm)": SettingsForm(settings.harvest),
         }
         inner = QWidget()
         inner_layout = QVBoxLayout(inner)
