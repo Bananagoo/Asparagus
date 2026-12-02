@@ -347,6 +347,22 @@ def test_one_click_harvests_a_valid_spear_and_returns_to_rest():
         w.close()
 
 
+def test_clicking_the_run_tab_detect_button_harvests_a_valid_spear():
+    # Regression: clicked(bool) passed checked=False into detect(allow_pick=...).
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w.tabs.setCurrentWidget(w.run_tab)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect_button.click()
+        assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
+        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
+    finally:
+        w.close()
+
+
 def test_reanalysing_a_burst_never_moves_the_arm():
     w = harvest_window()
     try:

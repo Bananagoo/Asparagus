@@ -458,7 +458,8 @@ class MainWindow(QMainWindow):
         self.detect_button = QPushButton("DETECT  (Space)")
         self.detect_button.setMinimumHeight(72)
         _paint(self.detect_button, BLUE, 24)
-        self.detect_button.clicked.connect(self.detect)
+        # A lambda: clicked(bool) would otherwise arrive as allow_pick=False.
+        self.detect_button.clicked.connect(lambda: self.detect(allow_pick=True))
         self.run_summary_label = QLabel("No run yet. Start run to time and save each spear.")
         self.run_summary_label.setWordWrap(True)
         self.run_summary_label.setStyleSheet(f"color: {MUTED};")
