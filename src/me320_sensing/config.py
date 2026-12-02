@@ -140,25 +140,31 @@ class DecisionSettings:
 
 @dataclass
 class HarvestSettings:
-    """Servo angles and speeds for one pick (docs/SETUP_GROUND_TRUTH.md).
+    """Servo angles and speeds for the two arm actions (docs/SETUP_GROUND_TRUTH.md).
 
-    The firmware steps a servo one degree every `ms_per_deg` and reports DONE when its
-    count reaches the target. If that is faster than the servo can really turn, DONE
-    arrives early: raise the value, or the settle time, if the gripper closes too soon.
+    PICK: the SWING servo whacks the spear off and returns to rest.
+    BUNCH: the WRAP servo wraps the elastic round the spears, then the TIP servo tips the
+    holder over so the bunch falls out. Each returns to its rest angle afterwards.
+
+    The firmware steps a servo one degree every `*_ms_per_deg` (0 = jump straight there)
+    and reports DONE when its count reaches the target. If that is faster than the servo
+    can really turn, DONE arrives early: raise the value, or the settle time.
     """
 
     swing_rest_deg: int = 0  # towards the camera
-    swing_spear_deg: int = 98  # aligned with the spear
-    swing_release_deg: int = 180  # away from the camera
-    grip_open_deg: int = 10
-    grip_closed_deg: int = 172  # tested grip on a 9 mm spear (180 would stall)
-    swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s
-    grip_ms_per_deg: int = 3  # open to closed in about 0.5 s
-    settle_after_swing_s: float = 0.10
-    # Seen on the robot 2026-11-26: with 0.15 s the arm swung away before the jaws had
-    # closed. The gripper closes reliably when given 2 s; 0.6 s is a first, untuned cut.
-    settle_after_close_s: float = 0.60
-    settle_after_open_s: float = 0.15  # the spear drops as soon as the jaws start to open
+    swing_spear_deg: int = 98  # end of the whack (aligned with the spear)
+    swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s; 0 = as fast as the servo goes
+    settle_after_hit_s: float = 0.10  # pause at the end of the whack before returning
+
+    # PLACEHOLDERS: set from the real mechanism with the Testing-tab buttons.
+    wrap_rest_deg: int = 0
+    wrap_active_deg: int = 90  # elastic wrapped round the bunch
+    wrap_ms_per_deg: int = 5
+    settle_after_wrap_s: float = 0.50  # let the elastic seat before the holder tips
+    tip_rest_deg: int = 0
+    tip_active_deg: int = 90  # holder tipped over and out
+    tip_ms_per_deg: int = 5
+    settle_after_tip_s: float = 0.50  # let the bunch fall before the holder returns
 
 
 @dataclass

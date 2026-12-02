@@ -1,13 +1,13 @@
 // ME-320 asparagus harvester - Arduino Uno firmware.
 //
 // The laptop decides everything; this sketch carries out its commands over USB serial:
-// status LEDs, two servos (swing and gripper), and an optional 16x2 LCD.
+// status LEDs, three servos (swing, wrap, tip), and an optional 16x2 LCD.
 // Protocol: docs/SERIAL_PROTOCOL.md. Wiring: docs/SETUP_GROUND_TRUTH.md.
 //
 // SAFETY:
 //  * A RESULT packet is a report for the display. It never moves anything.
 //  * The servos are limp at power-up and after every HELLO. They are powered only by
-//    ENABLE,<seq>,1, which puts both at rest (swing 0, gripper open at 10).
+//    ENABLE,<seq>,1, which puts all three at their rest angles (all 0 for now).
 //  * SERVO moves are refused until then, and angles outside the tested range are
 //    rejected. STOP halts every servo where it is.
 //  * Power the servos from the external 5-6 V supply with a shared ground, never from
@@ -43,11 +43,14 @@ static bool silenceShown = false;
 static const uint8_t LED_TOP_PINS[3] = {5, 6, 7};     // LED 2, top: height
 static const uint8_t LED_BOTTOM_PINS[3] = {2, 3, 4};  // LED 1, bottom: colour
 
-// Servos, indexed by ProtoServo: swing, gripper.
-// Verified on the robot 2026-11-26: swing arm on D11, gripper on D12 (the range-test
-// sketch had them labelled the other way round).
-static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12};
-static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_MIN_DEG};  // rest: at camera, open
+// Servos, indexed by ProtoServo: swing (whacks the spear off), wrap (elastic), tip
+// (tips the bunch holder over and out).
+// Swing on D11 was verified on the robot 2026-11-26. WRAP on D12 and TIP on D10 are
+// PLACEHOLDERS: check them against the wiring before enabling the arm.
+static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12, 10};
+// Rest angles are PLACEHOLDERS for wrap and tip: set them to the mechanisms' real rest
+// positions, because ENABLE drives every servo here at once.
+static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, 0, 0};
 
 struct Axis {
   Servo servo;

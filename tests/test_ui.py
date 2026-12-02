@@ -335,14 +335,14 @@ def test_one_click_harvests_a_valid_spear_and_returns_to_rest():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}  # at rest on enabling
+        assert firmware_of(w).servo == {"SWING": 0, "WRAP": 0, "TIP": 0}  # at rest on enabling
         w._set_demo_scene("dark-healthy-long")
         wait(lambda: False, 0.2)
         w.detect()
-        assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
+        assert wait(lambda: len(firmware_of(w).moves) == 2 and not w.picking)
         assert firmware_of(w).leds == ("G", "G")
-        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}
+        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("SWING", 0)]
+        assert firmware_of(w).servo == {"SWING": 0, "WRAP": 0, "TIP": 0}
     finally:
         w.close()
 
@@ -378,9 +378,9 @@ def test_pick_timings_can_be_tuned_live_from_the_parameters_panel():
     w = make_window()
     try:
         form = w.params_panel.forms["Harvest (arm)"]
-        form._editors["settle_after_close_s"].setValue(2.0)
+        form._editors["settle_after_wrap_s"].setValue(2.0)
         form._editors["swing_spear_deg"].setValue(96)
-        assert w.settings.harvest.settle_after_close_s == 2.0
+        assert w.settings.harvest.settle_after_wrap_s == 2.0
         assert w.settings.harvest.swing_spear_deg == 96
     finally:
         w.close()
@@ -514,9 +514,13 @@ def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
         assert wait(lambda: firmware_of(w).enabled)
         assert wait(lambda: w.jog_buttons["swing_spear_deg"].isEnabled())
         w.jog_buttons["swing_spear_deg"].click()
-        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 10} and not w.picking)
-        w.jog_buttons["grip_closed_deg"].click()
-        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 172} and not w.picking)
+        assert wait(
+            lambda: firmware_of(w).servo == {"SWING": 98, "WRAP": 0, "TIP": 0} and not w.picking
+        )
+        w.jog_buttons["wrap_active_deg"].click()
+        assert wait(
+            lambda: firmware_of(w).servo == {"SWING": 98, "WRAP": 90, "TIP": 0} and not w.picking
+        )
     finally:
         w.close()
 
@@ -585,7 +589,7 @@ def test_the_override_lets_an_unsteady_camera_judge_and_pick_with_a_warning(monk
         w.detect()
         assert wait(lambda: len(w.run.records) == 1 and not w.picking)
         assert w.run.records[0].outcome == "harvested"
-        assert len(firmware_of(w).moves) == 5
+        assert len(firmware_of(w).moves) == 2
     finally:
         w.close()
 

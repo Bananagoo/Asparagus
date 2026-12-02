@@ -63,7 +63,7 @@ from me320_sensing.detection import (
     capture_backdrop_reference,
     draw_detection_overlay,
 )
-from me320_sensing.harvest import alignment, run_pick, verdict
+from me320_sensing.harvest import alignment, run_bunch, run_pick, verdict
 from me320_sensing.models import Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
@@ -111,8 +111,18 @@ JOG_MOVES = (
             ("swing_release_deg", "Release"),
         ),
     ),
-    ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
+    (
+        "WRAP",
+        "Wrap (elastic)",
+        (("wrap_rest_deg", "Rest"), ("wrap_active_deg", "Wrap")),
+    ),
+    (
+        "TIP",
+        "Tip (holder)",
+        (("tip_rest_deg", "Rest"), ("tip_active_deg", "Tip over")),
+    ),
 )
+JOG_RATE_FIELD = {"SWING": "swing_ms_per_deg", "WRAP": "wrap_ms_per_deg", "TIP": "tip_ms_per_deg"}
 
 
 def _paint(button: QPushButton, color: str, font_px: int) -> None:
@@ -396,6 +406,23 @@ class MainWindow(QMainWindow):
         _paint(self.test_button, BLUE, 22)
         self.test_button.clicked.connect(lambda: self.detect(allow_pick=False))
 
+        self.pick_button = QPushButton("PICK  (swing and hit)")
+        self.pick_button.setToolTip(
+            "Whacks the spear off, then returns to rest. Needs Arm enabled."
+        )
+        _paint(self.pick_button, GREEN, 18)
+        self.pick_button.clicked.connect(lambda: self.manual_action("Pick", run_pick))
+        self.bunch_button = QPushButton("BUNCH  (wrap, then tip out)")
+        self.bunch_button.setToolTip(
+            "Wraps the elastic, then tips the bunch out. Needs Arm enabled."
+        )
+        _paint(self.bunch_button, GREEN, 18)
+        self.bunch_button.clicked.connect(lambda: self.manual_action("Bunch", run_bunch))
+        action_row = QHBoxLayout()
+        for button in (self.pick_button, self.bunch_button):
+            button.setMinimumHeight(56)
+            action_row.addWidget(button)
+
         arm = QGroupBox("Move the arm by hand (needs Arm enabled)")
         grid = QGridLayout(arm)
         self.jog_buttons: dict[str, QPushButton] = {}
@@ -432,6 +459,7 @@ class MainWindow(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(self.test_button)
+        layout.addLayout(action_row)
         layout.addWidget(arm)
         layout.addWidget(tools)
         layout.addStretch()
@@ -1106,7 +1134,7 @@ class MainWindow(QMainWindow):
             return
         hs = self.settings.harvest
         angle = getattr(hs, field)
-        rate = hs.swing_ms_per_deg if servo == "SWING" else hs.grip_ms_per_deg
+        rate = getattr(hs, JOG_RATE_FIELD[servo])
 
         def finished(*_args) -> None:
             self.picking = False
@@ -1115,6 +1143,28 @@ class MainWindow(QMainWindow):
         self.log(f"Arm test: {servo} -> {angle}")
         self._serial(
             lambda: self.link.move_servo(servo, angle, rate), finished, "Arm test", on_fail=finished
+        )
+
+    def manual_action(self, label: str, action) -> None:
+        """Run a whole PICK or BUNCH from the Testing tab (no detection involved)."""
+        if self.picking or not (self.link.connected and self.harvest_enabled.isChecked()):
+            return
+        hs = self.settings.harvest
+
+        def finished(*_args) -> None:
+            self.picking = False
+
+        def done(seconds) -> None:
+            self.picking = False
+            self.log(f"{label} finished in {seconds:.2f} s; back at rest.")
+
+        self.picking = True
+        self.log(f"{label}: starting.", "WARN")
+        self._serial(
+            lambda: action(self.link, hs),
+            done,
+            label,
+            on_fail=finished,
         )
 
     def connect_arduino_auto(self) -> None:
@@ -1388,7 +1438,7 @@ class MainWindow(QMainWindow):
         ready = cal is not None and cal.valid and not problems and not cal.missing_steps
         self.tabs.setTabText(0, "1  Calibration ✓" if ready else "1  Calibration")
         arm_ready = self.link.connected and self.harvest_enabled.isChecked()
-        for button in self.jog_buttons.values():
+        for button in (*self.jog_buttons.values(), self.pick_button, self.bunch_button):
             button.setEnabled(arm_ready)
         self.connect_arduino_button.setText(
             "Arduino connected ✓" if self.link.connected else "Connect Arduino"

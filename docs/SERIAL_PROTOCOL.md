@@ -32,8 +32,8 @@ produce **byte-identical** output for a corpus of edge cases plus 3000 fuzzed li
 | `RESULT,<seq>,<height>,<color>,<decision>,<conf>` | Show a detection result. | `ACK,<seq>,OK` |
 | `HARVEST,<seq>` | Explicit actuator request (test only). | V1: `ERROR,<seq>,ACTUATORS_DISABLED` |
 | `LEDS,<seq>,<top>,<bottom>` | Set the status LEDs. Each is `OFF`, `R`, `G` or `B`. Top = height, bottom = colour. | `INFO,leds:<top>,<bottom>` then `ACK,<seq>,OK` |
-| `ENABLE,<seq>,<0\|1>` | `1`: power both servos at rest (swing 0, gripper 10). `0`: let them go limp. `HELLO` also disables. | `INFO,actuators:ON\|OFF` then `ACK,<seq>,OK` |
-| `SERVO,<seq>,<SWING\|GRIP>,<angle>,<ms_per_deg>` | Move one servo. `angle` 0-180 (gripper 10-180). `ms_per_deg` 0-99; 0 jumps. Refused with `ACTUATORS_DISABLED` until enabled. | `INFO,servo:<name>,<angle>,MOVING`, `ACK,<seq>,OK`, and later `INFO,servo:<name>,<angle>,DONE` |
+| `ENABLE,<seq>,<0\|1>` | `1`: power all three servos at their rest angles. `0`: let them go limp. `HELLO` also disables. | `INFO,actuators:ON\|OFF` then `ACK,<seq>,OK` |
+| `SERVO,<seq>,<SWING\|WRAP\|TIP>,<angle>,<ms_per_deg>` | Move one servo. `angle` 0-180. `ms_per_deg` 0-99; 0 jumps. Refused with `ACTUATORS_DISABLED` until enabled. | `INFO,servo:<name>,<angle>,MOVING`, `ACK,<seq>,OK`, and later `INFO,servo:<name>,<angle>,DONE` |
 | `STOP,<seq>` | Halt every servo where it is. | `INFO,servo:STOP`, `ACK,<seq>,OK`, then `INFO,servo:<name>,<angle>,STOPPED` for each servo that was moving |
 
 ### Arduino → Laptop

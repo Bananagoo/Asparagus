@@ -71,15 +71,49 @@ class Step:
 
 
 def pick_steps(hs: HarvestSettings) -> list[Step]:
-    """One pick, starting and ending at rest (swing at rest angle, gripper open)."""
-    swing, grip = hs.swing_ms_per_deg, hs.grip_ms_per_deg
+    """One pick: whack the spear off, then return. Starts and ends at rest."""
+    rate = hs.swing_ms_per_deg
     return [
-        Step("SWING", hs.swing_spear_deg, swing, hs.settle_after_swing_s, "swing to the spear"),
-        Step("GRIP", hs.grip_closed_deg, grip, hs.settle_after_close_s, "close the gripper"),
-        Step("SWING", hs.swing_release_deg, swing, hs.settle_after_swing_s, "swing to release"),
-        Step("GRIP", hs.grip_open_deg, grip, hs.settle_after_open_s, "open the gripper"),
-        Step("SWING", hs.swing_rest_deg, swing, 0.0, "return to rest"),
+        Step("SWING", hs.swing_spear_deg, rate, hs.settle_after_hit_s, "whack the spear"),
+        Step("SWING", hs.swing_rest_deg, rate, 0.0, "return to rest"),
     ]
+
+
+def bunch_steps(hs: HarvestSettings) -> list[Step]:
+    """One bunching cycle: wrap the elastic, then tip the holder over and out."""
+    return [
+        Step(
+            "WRAP",
+            hs.wrap_active_deg,
+            hs.wrap_ms_per_deg,
+            hs.settle_after_wrap_s,
+            "wrap the elastic",
+        ),
+        Step("WRAP", hs.wrap_rest_deg, hs.wrap_ms_per_deg, 0.0, "reset the wrapper"),
+        Step(
+            "TIP", hs.tip_active_deg, hs.tip_ms_per_deg, hs.settle_after_tip_s, "tip the bunch out"
+        ),
+        Step("TIP", hs.tip_rest_deg, hs.tip_ms_per_deg, 0.0, "reset the holder"),
+    ]
+
+
+def _run_steps(
+    link,
+    steps: list[Step],
+    sleep: Callable[[float], None],
+    log: Callable[[str], None] | None,
+    label: str,
+) -> float:
+    """Each move waits for the firmware's DONE. A refused, stopped or unfinished move
+    raises LinkError and the remaining moves are not sent: the arm stays where it is."""
+    t0 = time.perf_counter()
+    for step in steps:
+        if log:
+            log(f"{label}: {step.what} ({step.servo} -> {step.angle})")
+        link.move_servo(step.servo, step.angle, step.ms_per_deg)
+        if step.settle_s > 0:
+            sleep(step.settle_s)
+    return time.perf_counter() - t0
 
 
 def run_pick(
@@ -88,16 +122,15 @@ def run_pick(
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
 ) -> float:
-    """Run one pick through `link` (an ArduinoLink). Returns the seconds it took.
+    """Run one pick through `link` (an ArduinoLink). Returns the seconds it took."""
+    return _run_steps(link, pick_steps(hs), sleep, log, "Pick")
 
-    Each move waits for the firmware's DONE. A refused, stopped or unfinished move
-    raises LinkError and the remaining moves are not sent: the arm stays where it is.
-    """
-    t0 = time.perf_counter()
-    for step in pick_steps(hs):
-        if log:
-            log(f"Pick: {step.what} ({step.servo} -> {step.angle})")
-        link.move_servo(step.servo, step.angle, step.ms_per_deg)
-        if step.settle_s > 0:
-            sleep(step.settle_s)
-    return time.perf_counter() - t0
+
+def run_bunch(
+    link,
+    hs: HarvestSettings,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> float:
+    """Run one bunching cycle through `link`. Returns the seconds it took."""
+    return _run_steps(link, bunch_steps(hs), sleep, log, "Bunch")

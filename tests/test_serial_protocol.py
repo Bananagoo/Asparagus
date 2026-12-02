@@ -174,7 +174,7 @@ def test_actuator_packets():
     assert sl.pack_enable(3, True) == b"ENABLE,3,1\n"
     assert sl.pack_enable(4, False) == b"ENABLE,4,0\n"
     assert sl.pack_servo(5, "SWING", 98, 4) == b"SERVO,5,SWING,98,4\n"
-    assert sl.pack_servo(6, "GRIP", 172, 0) == b"SERVO,6,GRIP,172,0\n"
+    assert sl.pack_servo(6, "WRAP", 90, 0) == b"SERVO,6,WRAP,90,0\n"
     assert sl.pack_stop(7) == b"STOP,7\n"
 
 
@@ -185,7 +185,7 @@ def test_actuator_packets():
         lambda sl: sl.pack_leds(1, "g", "R"),
         lambda sl: sl.pack_servo(1, "SWING", 181, 4),
         lambda sl: sl.pack_servo(1, "SWING", 90.5, 4),
-        lambda sl: sl.pack_servo(1, "GRIP", 9, 3),
+        lambda sl: sl.pack_servo(1, "TIP", 181, 3),
         lambda sl: sl.pack_servo(1, "ELBOW", 90, 3),
         lambda sl: sl.pack_servo(1, "SWING", 90, 100),
         lambda sl: sl.pack_servo(1, "SWING", 90, -1),
@@ -208,6 +208,6 @@ def test_actuator_commands_parse():
         ("SWING", "98", "4"),
     )
     assert sl.parse_command(b"LEDS,1,G,R\n").fields == ("G", "R")
-    for bad in (b"SERVO,5,SWING,98\n", b"LEDS,1,G\n", b"ENABLE,1,2\n", b"SERVO,1,GRIP,5,3\n"):
+    for bad in (b"SERVO,5,SWING,98\n", b"LEDS,1,G\n", b"ENABLE,1,2\n", b"SERVO,1,TIP,5,3,9\n"):
         with pytest.raises(sl.ProtocolError):
             sl.parse_command(bad)

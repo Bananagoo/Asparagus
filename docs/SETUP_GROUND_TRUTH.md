@@ -55,36 +55,39 @@ Each pin driven HIGH one at a time with `arduino/led_test/led_test.ino`.
 
 ## Motors (servo positions)
 
-Two MG995 servos on an external 5-6 V supply, ground shared with the Uno. Pins were
-verified on the robot on 2026-11-26 by moving one servo at a time: the range test
-sketch labels them the other way round (swing 12, gripper 11), which is wrong for
-this wiring. Angles are as reported by the team.
+**Design change (2026-12-02):** the gripper is gone. Three servos on an external 5-6 V
+supply, ground shared with the Uno: SWING whacks the spear off, then WRAP and TIP make
+the bunch. Angles are as reported by the team unless marked PLACEHOLDER.
 
-### Motor 1: swing, pin D11
+### Motor 1: swing, pin D11 (verified 2026-11-26)
 
 | Command | Position |
 | --- | --- |
 | 0 | **Rest / start.** Swung towards the camera |
-| 98 | Aligned with the asparagus (measured at one spear position) |
-| 180 | **Release.** Swung away from the camera, perpendicular to the rail |
+| 98 (95 being tried) | End of the whack: aligned with the asparagus (measured at one spear position) |
 
-### Motor 2: gripper, pin D12
+### Motor 2: wrap (elastic), pin D12 (PLACEHOLDER pin, was the gripper's)
 
 | Command | Position |
 | --- | --- |
-| 10 | Fully open |
-| 172 | Closed on a 9 mm spear (tested grip) |
-| 180 | Fully closed (not used: stalls against a spear) |
+| 0 | Rest (PLACEHOLDER) |
+| 90 | Elastic wrapped round the bunch (PLACEHOLDER) |
 
-### Pick sequence
+### Motor 3: tip (bunch holder), pin D10 (PLACEHOLDER pin)
 
-From rest (swing 0, gripper open at 10):
+| Command | Position |
+| --- | --- |
+| 0 | Rest (PLACEHOLDER) |
+| 90 | Holder tipped over and out (PLACEHOLDER) |
 
-1. Swing to 98 (at the spear).
-2. Close the gripper to 172.
-3. Swing to 180 (away from the camera).
-4. Open the gripper to 10 (release).
-5. Swing back to 0 (rest).
+### Sequences (two separate buttons on the Testing tab)
+
+**Pick:** swing to the spear angle (whack), then back to 0.
+
+**Bunch:** wrap to its active angle, back to rest, tip over, back to rest.
+
+ENABLE drives all three servos to their rest angles at once, so the WRAP and TIP rest
+angles must be the mechanisms' real rest positions before enabling the arm.
 
 ## Spear and camera
 

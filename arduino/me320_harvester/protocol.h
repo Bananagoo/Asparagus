@@ -23,10 +23,9 @@ enum ProtoAction {
 };
 
 enum ProtoLed { LED_OFF = 0, LED_R, LED_G, LED_B };
-enum ProtoServo { SERVO_SWING = 0, SERVO_GRIP, SERVO_COUNT };
+enum ProtoServo { SERVO_SWING = 0, SERVO_WRAP, SERVO_TIP, SERVO_COUNT };
 
 #define SERVO_MAX_DEG 180
-#define GRIP_MIN_DEG 10  // gripper fully open; lower angles were never tested
 #define SERVO_MAX_MS_PER_DEG 99
 
 struct ProtoState {
