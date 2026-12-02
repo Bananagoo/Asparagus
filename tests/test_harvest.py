@@ -80,7 +80,7 @@ def test_run_pick_sends_every_move_and_ends_at_rest():
         ("GRIP", 10),
         ("SWING", 0),
     ]
-    assert firmware.servo == {"SWING": 0, "GRIP": 10}
+    assert firmware.servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}
     assert seconds >= 0
     assert all(p > 0 for p in pauses) and sum(pauses) < 1.0  # no long built-in waits
 

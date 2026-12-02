@@ -15,7 +15,7 @@ static const char* const COLORS[] = {"BLACK", "NON_BLACK", "UNKNOWN"};
 static const char* const COLOR_LCD[] = {"BLACK", "NON-BLK", "UNKNOWN"};
 static const char* const DECISIONS[] = {"ELIGIBLE", "REJECT", "UNKNOWN"};
 const char* const PROTO_LED_NAMES[] = {"OFF", "R", "G", "B"};
-const char* const PROTO_SERVO_NAMES[] = {"SWING", "GRIP"};
+const char* const PROTO_SERVO_NAMES[] = {"SWING", "GRIP", "BUNCH"};
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 

@@ -260,6 +260,40 @@ def test_a_new_session_disables_the_servos(host_binary):
     )
 
 
+# ------------------------------------------------ bunching servo on D10 (added 2026-12-02)
+
+BUNCH_CORPUS = [
+    b"HELLO,1\n",
+    b"SERVO,1,BUNCH,90,3\n",  # not enabled yet
+    b"ENABLE,2,1\n",
+    b"SERVO,3,BUNCH,90,3\n",
+    b"SERVO,4,BUNCH,0,0\n",  # no lower limit, unlike the gripper
+    b"SERVO,5,BUNCH,180,3\n",
+    b"SERVO,6,BUNCH,181,3\n",
+    b"SERVO,7,bunch,90,3\n",
+]
+
+
+@pytest.mark.parametrize("actuators", [False, True])
+def test_bunch_corpus_matches_python_mirror(host_binary, actuators):
+    data = b"".join(BUNCH_CORPUS)
+    assert run_firmware(host_binary, data, actuators) == run_python(data, actuators)
+
+
+def test_bunch_servo_moves_over_its_full_range(host_binary):
+    out = run_firmware(host_binary, b"".join(BUNCH_CORPUS), actuators=True)
+    assert _replies(out) == [
+        "ERROR,1,ACTUATORS_DISABLED",
+        "ACK,2,OK",
+        "ACK,3,OK",
+        "ACK,4,OK",
+        "ACK,5,OK",
+        "ERROR,6,BAD_FIELD",
+        "ERROR,7,BAD_FIELD",
+    ]
+    assert "INFO,servo:BUNCH,90,MOVING" in out
+
+
 def test_result_still_never_moves_anything_when_enabled(host_binary):
     data = b"HELLO,1\nENABLE,1,1\nRESULT,2,95.0,BLACK,ELIGIBLE,0.99\n"
     out = run_firmware(host_binary, data, actuators=True)

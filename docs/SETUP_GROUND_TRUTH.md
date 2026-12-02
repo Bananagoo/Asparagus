@@ -55,7 +55,7 @@ Each pin driven HIGH one at a time with `arduino/led_test/led_test.ino`.
 
 ## Motors (servo positions)
 
-Two MG995 servos on an external 5-6 V supply, ground shared with the Uno. Pins were
+Three MG995 servos on an external 5-6 V supply, ground shared with the Uno. Pins were
 verified on the robot on 2026-11-26 by moving one servo at a time: the range test
 sketch labels them the other way round (swing 12, gripper 11), which is wrong for
 this wiring. Angles are as reported by the team.
@@ -75,6 +75,16 @@ this wiring. Angles are as reported by the team.
 | 10 | Fully open |
 | 172 | Closed on a 9 mm spear (tested grip) |
 | 180 | Fully closed (not used: stalls against a spear) |
+
+### Motor 3: buncher, pin D10 (added 2026-12-02, not yet tested)
+
+Same servo model as the other two. Angles are placeholders until tested on the robot
+from the Testing tab; the firmware powers it up at 0.
+
+| Command | Position |
+| --- | --- |
+| 0 | Rest (placeholder) |
+| 90 | Bunch (placeholder) |
 
 ### Pick sequence
 

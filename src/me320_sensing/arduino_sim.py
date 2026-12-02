@@ -33,8 +33,8 @@ _EXPECTED_FIELDS = {
     "RESULT": 6,
 }
 _LED_NAMES = ("OFF", "R", "G", "B")
-_SERVO_NAMES = ("SWING", "GRIP")
-SERVO_REST_DEG = {"SWING": 0, "GRIP": 10}  # where the firmware powers the servos up
+_SERVO_NAMES = ("SWING", "GRIP", "BUNCH")
+SERVO_REST_DEG = {"SWING": 0, "GRIP": 10, "BUNCH": 0}  # where the firmware powers the servos up
 GRIP_MIN_DEG = 10
 
 
@@ -64,7 +64,7 @@ class SimulatedFirmware:
         self.lcd = ("", "")
         self.enabled = False  # servos powered (ENABLE,<seq>,1)
         self.leds = ("OFF", "OFF")  # top, bottom
-        self.servo: dict[str, int | None] = {"SWING": None, "GRIP": None}  # None = limp
+        self.servo: dict[str, int | None] = dict.fromkeys(_SERVO_NAMES)  # None = limp
         self.moves: list[tuple[str, int, int]] = []  # (servo, angle, ms_per_deg) accepted
         self._buf = ""
         self._overflow = False
@@ -198,7 +198,7 @@ class SimulatedFirmware:
 
     def _set_enabled(self, on: bool) -> None:
         self.enabled = on
-        self.servo = dict(SERVO_REST_DEG) if on else {"SWING": None, "GRIP": None}
+        self.servo = dict(SERVO_REST_DEG) if on else dict.fromkeys(_SERVO_NAMES)
 
 
 class SimulatedSerial:

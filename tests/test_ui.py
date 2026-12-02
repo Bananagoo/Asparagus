@@ -335,14 +335,14 @@ def test_one_click_harvests_a_valid_spear_and_returns_to_rest():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}  # at rest on enabling
+        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}  # at rest on enabling
         w._set_demo_scene("dark-healthy-long")
         wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
         assert firmware_of(w).leds == ("G", "G")
         assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10}
+        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}
     finally:
         w.close()
 
@@ -530,9 +530,13 @@ def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
         assert wait(lambda: firmware_of(w).enabled)
         assert wait(lambda: w.jog_buttons["swing_spear_deg"].isEnabled())
         w.jog_buttons["swing_spear_deg"].click()
-        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 10} and not w.picking)
+        assert wait(
+            lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 10, "BUNCH": 0} and not w.picking
+        )
         w.jog_buttons["grip_closed_deg"].click()
-        assert wait(lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 172} and not w.picking)
+        assert wait(
+            lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 172, "BUNCH": 0} and not w.picking
+        )
     finally:
         w.close()
 

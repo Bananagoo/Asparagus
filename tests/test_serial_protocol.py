@@ -198,6 +198,16 @@ def test_bad_actuator_packets_are_rejected(call):
         call(sl)
 
 
+def test_bunch_servo_packets():
+    from me320_sensing import serial_link as sl
+
+    assert sl.pack_servo(1, "BUNCH", 90, 3) == b"SERVO,1,BUNCH,90,3\n"
+    assert sl.pack_servo(2, "BUNCH", 0, 0) == b"SERVO,2,BUNCH,0,0\n"
+    assert sl.parse_command(b"SERVO,3,BUNCH,0,3\n").fields == ("BUNCH", "0", "3")
+    with pytest.raises(ValueError):
+        sl.pack_servo(4, "BUNCH", 181, 3)
+
+
 def test_actuator_commands_parse():
     from me320_sensing import serial_link as sl
 

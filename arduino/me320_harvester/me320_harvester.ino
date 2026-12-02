@@ -1,7 +1,7 @@
 // ME-320 asparagus harvester - Arduino Uno firmware.
 //
 // The laptop decides everything; this sketch carries out its commands over USB serial:
-// status LEDs, two servos (swing and gripper), and an optional 16x2 LCD.
+// status LEDs, three servos (swing, gripper, buncher), and an optional 16x2 LCD.
 // Protocol: docs/SERIAL_PROTOCOL.md. Wiring: docs/SETUP_GROUND_TRUTH.md.
 //
 // SAFETY:
@@ -43,11 +43,13 @@ static bool silenceShown = false;
 static const uint8_t LED_TOP_PINS[3] = {5, 6, 7};     // LED 2, top: height
 static const uint8_t LED_BOTTOM_PINS[3] = {2, 3, 4};  // LED 1, bottom: colour
 
-// Servos, indexed by ProtoServo: swing, gripper.
+// Servos, indexed by ProtoServo: swing, gripper, buncher.
 // Verified on the robot 2026-11-26: swing arm on D11, gripper on D12 (the range-test
 // sketch had them labelled the other way round).
-static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12};
-static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_MIN_DEG};  // rest: at camera, open
+// Buncher on D10 added 2026-12-02 (same servo model as the other two; untested range).
+static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12, 10};
+// rest: swing at camera, gripper open, buncher at 0
+static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_MIN_DEG, 0};
 
 struct Axis {
   Servo servo;

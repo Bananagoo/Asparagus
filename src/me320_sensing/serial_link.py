@@ -48,7 +48,7 @@ class Command(StrEnum):
 
 
 LED_COLORS = ("OFF", "R", "G", "B")
-SERVO_NAMES = ("SWING", "GRIP")
+SERVO_NAMES = ("SWING", "GRIP", "BUNCH")
 SERVO_MAX_DEG = 180
 GRIP_MIN_DEG = 10  # gripper fully open; the firmware rejects anything lower
 SERVO_MAX_MS_PER_DEG = 99

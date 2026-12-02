@@ -255,15 +255,15 @@ def test_enable_puts_servos_at_rest_then_moves_wait_for_done():
     logs = []
     link, firmware = actuator_link(logs)
     assert link.enable_actuators(True).detail == "OK"
-    assert firmware.servo == {"SWING": 0, "GRIP": 10}
+    assert firmware.servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}
     done = link.move_servo("SWING", 98, ms_per_deg=4)
     assert done.detail == "servo:SWING,98,DONE"
     assert link.last_tx == "SERVO,2,SWING,98,4"
     assert firmware.moves == [("SWING", 98, 4)]
     link.move_servo("GRIP", 172, ms_per_deg=3)
-    assert firmware.servo == {"SWING": 98, "GRIP": 172}
+    assert firmware.servo == {"SWING": 98, "GRIP": 172, "BUNCH": 0}
     link.enable_actuators(False)
-    assert firmware.servo == {"SWING": None, "GRIP": None}
+    assert firmware.servo == {"SWING": None, "GRIP": None, "BUNCH": None}
 
 
 @pytest.mark.parametrize(
@@ -276,6 +276,17 @@ def test_bad_servo_requests_are_rejected_before_sending(name, angle, rate):
     with pytest.raises(ValueError):
         link.move_servo(name, angle, ms_per_deg=rate)
     assert firmware.moves == []
+
+
+def test_bunch_servo_rests_at_zero_and_moves():
+    link, firmware = actuator_link()
+    link.enable_actuators(True)
+    assert firmware.servo["BUNCH"] == 0
+    done = link.move_servo("BUNCH", 90, ms_per_deg=3)
+    assert done.detail == "servo:BUNCH,90,DONE"
+    assert firmware.moves == [("BUNCH", 90, 3)]
+    link.enable_actuators(False)
+    assert firmware.servo["BUNCH"] is None
 
 
 class NeverFinishes(SimulatedSerial):
