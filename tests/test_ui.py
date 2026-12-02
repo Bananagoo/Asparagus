@@ -541,6 +541,59 @@ def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
         w.close()
 
 
+def test_buncher_buttons_move_only_the_buncher_at_its_own_speed():
+    w = harvest_window()
+    try:
+        assert not w.jog_buttons["bunch_closed_deg"].isEnabled()
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: w.jog_buttons["bunch_closed_deg"].isEnabled())
+        w.settings.harvest.bunch_ms_per_deg = 7
+        w.jog_buttons["bunch_closed_deg"].click()
+        assert wait(
+            lambda: firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 90} and not w.picking
+        )
+        w.jog_buttons["bunch_rest_deg"].click()
+        assert wait(lambda: firmware_of(w).servo["BUNCH"] == 0 and not w.picking)
+        assert firmware_of(w).moves == [("BUNCH", 90, 7), ("BUNCH", 0, 7)]
+    finally:
+        w.close()
+
+
+def test_each_motor_can_be_sent_to_a_typed_angle():
+    w = harvest_window()
+    try:
+        assert set(w.angle_boxes) == set(w.go_buttons) == {"SWING", "GRIP", "BUNCH"}
+        assert w.angle_boxes["GRIP"].minimum() == 10  # the firmware rejects lower
+        assert w.angle_boxes["BUNCH"].minimum() == 0
+        assert all(b.maximum() == 180 for b in w.angle_boxes.values())
+        assert not w.go_buttons["BUNCH"].isEnabled()
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: w.go_buttons["BUNCH"].isEnabled())
+        for servo, angle in (("SWING", 45), ("GRIP", 120), ("BUNCH", 135)):
+            w.angle_boxes[servo].setValue(angle)
+            w.go_buttons[servo].click()
+            assert wait(lambda s=servo, a=angle: firmware_of(w).servo[s] == a and not w.picking)
+        hs = w.settings.harvest
+        assert firmware_of(w).moves == [
+            ("SWING", 45, hs.swing_ms_per_deg),
+            ("GRIP", 120, hs.grip_ms_per_deg),
+            ("BUNCH", 135, hs.bunch_ms_per_deg),
+        ]
+    finally:
+        w.close()
+
+
+def test_typed_angle_does_nothing_while_the_arm_is_disabled():
+    w = harvest_window()
+    try:
+        w.angle_boxes["BUNCH"].setValue(90)
+        w.move_to("BUNCH", 90)  # even if called directly
+        wait(lambda: False, 0.3)
+        assert firmware_of(w).moves == []
+    finally:
+        w.close()
+
+
 def test_arduino_can_be_connected_from_the_main_screen():
     w = make_window()
     try:

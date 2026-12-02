@@ -152,8 +152,11 @@ class HarvestSettings:
     swing_release_deg: int = 180  # away from the camera
     grip_open_deg: int = 10
     grip_closed_deg: int = 172  # tested grip on a 9 mm spear (180 would stall)
+    bunch_rest_deg: int = 0  # buncher on D10: placeholder until tested on the robot
+    bunch_closed_deg: int = 90  # placeholder until tested on the robot
     swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s
     grip_ms_per_deg: int = 3  # open to closed in about 0.5 s
+    bunch_ms_per_deg: int = 3
     settle_after_swing_s: float = 0.10
     # Seen on the robot 2026-11-26: with 0.15 s the arm swung away before the jaws had
     # closed. The gripper closes reliably when given 2 s; 0.6 s is a first, untuned cut.

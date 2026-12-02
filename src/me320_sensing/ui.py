@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -67,6 +68,8 @@ from me320_sensing.harvest import alignment, run_pick, verdict
 from me320_sensing.models import Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
+    GRIP_MIN_DEG,
+    SERVO_MAX_DEG,
     SIMULATED_PORT,
     ArduinoLink,
     Reply,
@@ -112,7 +115,14 @@ JOG_MOVES = (
         ),
     ),
     ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
+    ("BUNCH", "Buncher", (("bunch_rest_deg", "Rest"), ("bunch_closed_deg", "Bunch"))),
 )
+# Per servo: (HarvestSettings field for its speed, field for its rest angle, lowest angle)
+SERVO_SETTINGS = {
+    "SWING": ("swing_ms_per_deg", "swing_rest_deg", 0),
+    "GRIP": ("grip_ms_per_deg", "grip_open_deg", GRIP_MIN_DEG),
+    "BUNCH": ("bunch_ms_per_deg", "bunch_rest_deg", 0),
+}
 
 
 def _paint(button: QPushButton, color: str, font_px: int) -> None:
@@ -399,6 +409,9 @@ class MainWindow(QMainWindow):
         arm = QGroupBox("Move the arm by hand (needs Arm enabled)")
         grid = QGridLayout(arm)
         self.jog_buttons: dict[str, QPushButton] = {}
+        self.angle_boxes: dict[str, QSpinBox] = {}
+        self.go_buttons: dict[str, QPushButton] = {}
+        preset_cols = max(len(moves) for _, _, moves in JOG_MOVES)
         for r, (servo, title, moves) in enumerate(JOG_MOVES):
             grid.addWidget(QLabel(title), r, 0)
             for c, (field, text) in enumerate(moves):
@@ -407,9 +420,23 @@ class MainWindow(QMainWindow):
                 button.clicked.connect(lambda _=False, s=servo, f=field: self.jog(s, f))
                 self.jog_buttons[field] = button
                 grid.addWidget(button, r, c + 1)
+            _rate, rest_field, low = SERVO_SETTINGS[servo]
+            box = QSpinBox()
+            box.setRange(low, SERVO_MAX_DEG)
+            box.setValue(getattr(self.settings.harvest, rest_field))
+            box.setSuffix("°")
+            box.setMinimumHeight(36)
+            box.setToolTip(f"Any angle {low}-{SERVO_MAX_DEG}, then Go")
+            go = QPushButton("Go")
+            go.setMinimumHeight(36)
+            go.clicked.connect(lambda _=False, s=servo, b=box: self.move_to(s, b.value()))
+            self.angle_boxes[servo] = box
+            self.go_buttons[servo] = go
+            grid.addWidget(box, r, preset_cols + 1)
+            grid.addWidget(go, r, preset_cols + 2)
         note = QLabel("Angles and timings: Advanced → Parameters → Harvest (arm).")
         note.setStyleSheet(f"color: {MUTED};")
-        grid.addWidget(note, len(JOG_MOVES), 0, 1, 4)
+        grid.addWidget(note, len(JOG_MOVES), 0, 1, preset_cols + 3)
 
         tools = QGroupBox("Tools")
         tools_row = QHBoxLayout(tools)
@@ -1102,12 +1129,14 @@ class MainWindow(QMainWindow):
         )
 
     def jog(self, servo: str, field: str) -> None:
-        """Move one servo to one of the pick positions (Testing tab)."""
+        """Move one servo to one of its preset positions (Testing tab)."""
+        self.move_to(servo, getattr(self.settings.harvest, field))
+
+    def move_to(self, servo: str, angle: int) -> None:
+        """Move one servo to `angle` at its configured speed (Testing tab)."""
         if self.picking or not (self.link.connected and self.harvest_enabled.isChecked()):
             return
-        hs = self.settings.harvest
-        angle = getattr(hs, field)
-        rate = hs.swing_ms_per_deg if servo == "SWING" else hs.grip_ms_per_deg
+        rate = getattr(self.settings.harvest, SERVO_SETTINGS[servo][0])
 
         def finished(*_args) -> None:
             self.picking = False
@@ -1389,7 +1418,7 @@ class MainWindow(QMainWindow):
         ready = cal is not None and cal.valid and not problems and not cal.missing_steps
         self.tabs.setTabText(0, "1  Calibration ✓" if ready else "1  Calibration")
         arm_ready = self.link.connected and self.harvest_enabled.isChecked()
-        for button in self.jog_buttons.values():
+        for button in (*self.jog_buttons.values(), *self.go_buttons.values()):
             button.setEnabled(arm_ready)
         self.connect_arduino_button.setText(
             "Arduino connected ✓" if self.link.connected else "Connect Arduino"
