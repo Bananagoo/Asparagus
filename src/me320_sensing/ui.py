@@ -107,11 +107,10 @@ JOG_MOVES = (
         "Swing",
         (
             ("swing_rest_deg", "Rest"),
-            ("swing_spear_deg", "At spear"),
-            ("swing_release_deg", "Release"),
+            ("swing_spear_deg", "Hit"),
         ),
     ),
-    ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
+    ("BUNCH", "Bunch", (("bunch_rest_deg", "Rest"), ("bunch_active_deg", "Bunch"))),
 )
 
 
@@ -1106,7 +1105,7 @@ class MainWindow(QMainWindow):
             return
         hs = self.settings.harvest
         angle = getattr(hs, field)
-        rate = hs.swing_ms_per_deg if servo == "SWING" else hs.grip_ms_per_deg
+        rate = hs.swing_ms_per_deg if servo == "SWING" else hs.bunch_ms_per_deg
 
         def finished(*_args) -> None:
             self.picking = False

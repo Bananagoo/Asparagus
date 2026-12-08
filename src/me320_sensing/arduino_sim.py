@@ -33,9 +33,8 @@ _EXPECTED_FIELDS = {
     "RESULT": 6,
 }
 _LED_NAMES = ("OFF", "R", "G", "B")
-_SERVO_NAMES = ("SWING", "GRIP")
-SERVO_REST_DEG = {"SWING": 0, "GRIP": 10}  # where the firmware powers the servos up
-GRIP_MIN_DEG = 10
+_SERVO_NAMES = ("SWING", "BUNCH")
+SERVO_REST_DEG = {"SWING": 0, "BUNCH": 0}  # where the firmware powers the servos up
 
 
 def _small(token: str, max_digits: int, maximum: int) -> int | None:
@@ -64,7 +63,7 @@ class SimulatedFirmware:
         self.lcd = ("", "")
         self.enabled = False  # servos powered (ENABLE,<seq>,1)
         self.leds = ("OFF", "OFF")  # top, bottom
-        self.servo: dict[str, int | None] = {"SWING": None, "GRIP": None}  # None = limp
+        self.servo: dict[str, int | None] = {"SWING": None, "BUNCH": None}  # None = limp
         self.moves: list[tuple[str, int, int]] = []  # (servo, angle, ms_per_deg) accepted
         self._buf = ""
         self._overflow = False
@@ -151,7 +150,6 @@ class SimulatedFirmware:
                 tokens[2] not in _SERVO_NAMES
                 or angle is None
                 or rate is None
-                or (tokens[2] == "GRIP" and angle < GRIP_MIN_DEG)
             ):
                 return [f"ERROR,{seq},BAD_FIELD"]
 
@@ -198,7 +196,7 @@ class SimulatedFirmware:
 
     def _set_enabled(self, on: bool) -> None:
         self.enabled = on
-        self.servo = dict(SERVO_REST_DEG) if on else {"SWING": None, "GRIP": None}
+        self.servo = dict(SERVO_REST_DEG) if on else {"SWING": None, "BUNCH": None}
 
 
 class SimulatedSerial:

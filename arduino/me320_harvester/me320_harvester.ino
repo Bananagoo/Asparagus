@@ -1,13 +1,13 @@
 // ME-320 asparagus harvester - Arduino Uno firmware.
 //
 // The laptop decides everything; this sketch carries out its commands over USB serial:
-// status LEDs, two servos (swing and gripper), and an optional 16x2 LCD.
+// status LEDs, two servos (swing and bunch), and an optional 16x2 LCD.
 // Protocol: docs/SERIAL_PROTOCOL.md. Wiring: docs/SETUP_GROUND_TRUTH.md.
 //
 // SAFETY:
 //  * A RESULT packet is a report for the display. It never moves anything.
 //  * The servos are limp at power-up and after every HELLO. They are powered only by
-//    ENABLE,<seq>,1, which puts both at rest (swing 0, gripper open at 10).
+//    ENABLE,<seq>,1, which puts both at rest (both 0).
 //  * SERVO moves are refused until then, and angles outside the tested range are
 //    rejected. STOP halts every servo where it is.
 //  * Power the servos from the external 5-6 V supply with a shared ground, never from
@@ -43,11 +43,10 @@ static bool silenceShown = false;
 static const uint8_t LED_TOP_PINS[3] = {5, 6, 7};     // LED 2, top: height
 static const uint8_t LED_BOTTOM_PINS[3] = {2, 3, 4};  // LED 1, bottom: colour
 
-// Servos, indexed by ProtoServo: swing, gripper.
-// Verified on the robot 2026-11-26: swing arm on D11, gripper on D12 (the range-test
-// sketch had them labelled the other way round).
+// Servos, indexed by ProtoServo: swing arm on D11, bunch servo on D12 (pins verified
+// on the robot 2026-11-26).
 static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12};
-static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_MIN_DEG};  // rest: at camera, open
+static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, 0};  // swing: at camera; bunch: placeholder
 
 struct Axis {
   Servo servo;

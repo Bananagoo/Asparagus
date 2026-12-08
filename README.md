@@ -69,8 +69,9 @@ conservative: when in doubt it says **UNKNOWN**, and it never harvests by itself
 - Full demo mode with simulated camera, board, spears and Arduino.
 
 **Does not (yet):**
-- Move anything. There is no gripper or actuator control: the firmware refuses `HARVEST`,
-  and `ELIGIBLE` is a classification, not a command.
+- Harvest by grabbing. A pick is a single swing through the spear (to 170°) to hit it off,
+  then a return to rest; there is no grip or release step. The second servo (bunch) is
+  moved only by the manual test buttons for now.
 - Guarantee accuracy. Thresholds were tuned on simulated images only.
 - Correct lens distortion (no checkerboard/ChArUco intrinsic calibration, by decision).
 - Lock camera exposure or white balance (macOS rarely allows it; the app compensates

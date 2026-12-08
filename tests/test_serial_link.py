@@ -255,20 +255,20 @@ def test_enable_puts_servos_at_rest_then_moves_wait_for_done():
     logs = []
     link, firmware = actuator_link(logs)
     assert link.enable_actuators(True).detail == "OK"
-    assert firmware.servo == {"SWING": 0, "GRIP": 10}
+    assert firmware.servo == {"SWING": 0, "BUNCH": 0}
     done = link.move_servo("SWING", 98, ms_per_deg=4)
     assert done.detail == "servo:SWING,98,DONE"
     assert link.last_tx == "SERVO,2,SWING,98,4"
     assert firmware.moves == [("SWING", 98, 4)]
-    link.move_servo("GRIP", 172, ms_per_deg=3)
-    assert firmware.servo == {"SWING": 98, "GRIP": 172}
+    link.move_servo("BUNCH", 90, ms_per_deg=3)
+    assert firmware.servo == {"SWING": 98, "BUNCH": 90}
     link.enable_actuators(False)
-    assert firmware.servo == {"SWING": None, "GRIP": None}
+    assert firmware.servo == {"SWING": None, "BUNCH": None}
 
 
 @pytest.mark.parametrize(
     ("name", "angle", "rate"),
-    [("SWING", 181, 4), ("SWING", -1, 4), ("GRIP", 9, 3), ("ARM", 90, 3), ("SWING", 90, 100)],
+    [("SWING", 181, 4), ("SWING", -1, 4), ("ARM", 90, 3), ("ARM", 90, 3), ("SWING", 90, 100)],
 )
 def test_bad_servo_requests_are_rejected_before_sending(name, angle, rate):
     link, firmware = actuator_link()
@@ -325,7 +325,7 @@ def test_simulated_port_has_servos_available():
     link = ArduinoLink(FAST)
     link.open(SIMULATED_PORT)
     link.enable_actuators(True)
-    assert link.move_servo("GRIP", 172, ms_per_deg=3).detail.endswith("DONE")
+    assert link.move_servo("BUNCH", 90, ms_per_deg=3).detail.endswith("DONE")
 
 
 def test_no_request_can_slip_in_before_the_handshake_finishes(monkeypatch):

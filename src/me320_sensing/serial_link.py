@@ -48,9 +48,8 @@ class Command(StrEnum):
 
 
 LED_COLORS = ("OFF", "R", "G", "B")
-SERVO_NAMES = ("SWING", "GRIP")
+SERVO_NAMES = ("SWING", "BUNCH")
 SERVO_MAX_DEG = 180
-GRIP_MIN_DEG = 10  # gripper fully open; the firmware rejects anything lower
 SERVO_MAX_MS_PER_DEG = 99
 
 
@@ -174,9 +173,8 @@ def pack_enable(seq: int, on: bool) -> bytes:
 def _check_servo(name: str, angle: int, ms_per_deg: int) -> None:
     if name not in SERVO_NAMES:
         raise ValueError(f"servo must be one of {SERVO_NAMES}, got {name!r}")
-    low = GRIP_MIN_DEG if name == "GRIP" else 0
-    if isinstance(angle, bool) or not isinstance(angle, int) or not low <= angle <= SERVO_MAX_DEG:
-        raise ValueError(f"{name} angle must be a whole number {low}..{SERVO_MAX_DEG}: {angle!r}")
+    if isinstance(angle, bool) or not isinstance(angle, int) or not 0 <= angle <= SERVO_MAX_DEG:
+        raise ValueError(f"{name} angle must be a whole number 0..{SERVO_MAX_DEG}: {angle!r}")
     if (
         isinstance(ms_per_deg, bool)
         or not isinstance(ms_per_deg, int)
@@ -514,7 +512,7 @@ class ArduinoLink:
         return self.request(lambda s: pack_leds(s, top, bottom))
 
     def enable_actuators(self, on: bool) -> Reply:
-        """Power the servos at rest (swing 0, gripper open), or let them go limp."""
+        """Power the servos at rest (swing 0, bunch 0), or let them go limp."""
         reply = self.request(lambda s: pack_enable(s, on))
         if reply.kind is ReplyKind.ERROR:
             raise LinkError(f"Arduino refused ENABLE: {reply.detail}")

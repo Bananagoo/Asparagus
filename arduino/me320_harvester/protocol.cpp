@@ -15,7 +15,7 @@ static const char* const COLORS[] = {"BLACK", "NON_BLACK", "UNKNOWN"};
 static const char* const COLOR_LCD[] = {"BLACK", "NON-BLK", "UNKNOWN"};
 static const char* const DECISIONS[] = {"ELIGIBLE", "REJECT", "UNKNOWN"};
 const char* const PROTO_LED_NAMES[] = {"OFF", "R", "G", "B"};
-const char* const PROTO_SERVO_NAMES[] = {"SWING", "GRIP"};
+const char* const PROTO_SERVO_NAMES[] = {"SWING", "BUNCH"};
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -208,8 +208,7 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
   if (strcmp(cmd, "SERVO") == 0) {
     a1 = index_in(tok[2], PROTO_SERVO_NAMES, COUNT(PROTO_SERVO_NAMES));
     if (a1 < 0 || !parse_small(tok[3], 3, SERVO_MAX_DEG, &a2) ||
-        !parse_small(tok[4], 2, SERVO_MAX_MS_PER_DEG, &a3) ||
-        (a1 == SERVO_GRIP && a2 < GRIP_MIN_DEG)) {
+        !parse_small(tok[4], 2, SERVO_MAX_MS_PER_DEG, &a3)) {
       reply_error(out, seq, "BAD_FIELD");
       return;
     }

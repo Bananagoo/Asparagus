@@ -17,7 +17,7 @@ BOARD_CALIBRATION_PATH = DATA_DIR / "board_calibration.json"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 LOG_DIR = Path("logs")
 CAPTURE_DIR = Path("captures")
-# --- Calibration board (authoritative design values, docs/PROJECT_SPEC.md §4) ---
+# --- Calibration board (authoritative design ok values, docs/PROJECT_SPEC.md §4) ---
 SHEET_WIDTH_MM = 210.0
 SHEET_HEIGHT_MM = 297.0
 
@@ -144,21 +144,17 @@ class HarvestSettings:
 
     The firmware steps a servo one degree every `ms_per_deg` and reports DONE when its
     count reaches the target. If that is faster than the servo can really turn, DONE
-    arrives early: raise the value, or the settle time, if the gripper closes too soon.
+    arrives early: raise the value, or the settle time, if the arm reports DONE too soon.
     """
 
     swing_rest_deg: int = 0  # towards the camera
-    swing_spear_deg: int = 98  # aligned with the spear
-    swing_release_deg: int = 180  # away from the camera
-    grip_open_deg: int = 10
-    grip_closed_deg: int = 172  # tested grip on a 9 mm spear (180 would stall)
-    swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s
-    grip_ms_per_deg: int = 3  # open to closed in about 0.5 s
+    swing_spear_deg: int = 170  # swings through the spear to hit it
+    # Bunching servo: both angles are placeholders, not measured on the robot yet.
+    bunch_rest_deg: int = 0
+    bunch_active_deg: int = 90
+    bunch_ms_per_deg: int = 5
+    swing_ms_per_deg: int = 5  # 170 degrees in about 0.85 s
     settle_after_swing_s: float = 0.10
-    # Seen on the robot 2026-11-26: with 0.15 s the arm swung away before the jaws had
-    # closed. The gripper closes reliably when given 2 s; 0.6 s is a first, untuned cut.
-    settle_after_close_s: float = 0.60
-    settle_after_open_s: float = 0.15  # the spear drops as soon as the jaws start to open
 
 
 @dataclass

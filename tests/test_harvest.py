@@ -53,10 +53,7 @@ def test_no_spear_turns_both_leds_off_and_never_harvests():
 def test_pick_steps_follow_the_agreed_sequence():
     steps = [(s.servo, s.angle) for s in pick_steps(HarvestSettings())]
     assert steps == [
-        ("SWING", 98),  # to the spear
-        ("GRIP", 172),  # close on it
-        ("SWING", 180),  # away from the camera
-        ("GRIP", 10),  # release
+        ("SWING", 170),  # through the spear
         ("SWING", 0),  # back to rest
     ]
 
@@ -74,23 +71,20 @@ def test_run_pick_sends_every_move_and_ends_at_rest():
     pauses = []
     seconds = run_pick(link, HarvestSettings(), sleep=pauses.append)
     assert [(name, angle) for name, angle, _rate in firmware.moves] == [
-        ("SWING", 98),
-        ("GRIP", 172),
-        ("SWING", 180),
-        ("GRIP", 10),
+        ("SWING", 170),
         ("SWING", 0),
     ]
-    assert firmware.servo == {"SWING": 0, "GRIP": 10}
+    assert firmware.servo == {"SWING": 0, "BUNCH": 0}
     assert seconds >= 0
     assert all(p > 0 for p in pauses) and sum(pauses) < 1.0  # no long built-in waits
 
 
 def test_run_pick_uses_the_configured_angles_and_speeds():
     link, firmware = enabled_link()
-    hs = HarvestSettings(swing_spear_deg=95, grip_closed_deg=170, swing_ms_per_deg=7)
+    hs = HarvestSettings(swing_spear_deg=95, swing_ms_per_deg=7)
     run_pick(link, hs, sleep=lambda _s: None)
     assert firmware.moves[0] == ("SWING", 95, 7)
-    assert firmware.moves[1][:2] == ("GRIP", 170)
+    assert firmware.moves[1][:2] == ("SWING", 0)
 
 
 def test_run_pick_stops_at_the_first_refused_move():
@@ -102,7 +96,7 @@ def test_run_pick_stops_at_the_first_refused_move():
     assert serial_obj.firmware.moves == []
 
 
-# ---- slot alignment: guidance for the gripper, never part of the verdict
+# ---- slot alignment: guidance for the arm, never part of the verdict
 
 
 def test_alignment_text_says_which_way_the_spear_is_off():

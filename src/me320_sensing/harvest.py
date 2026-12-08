@@ -71,13 +71,15 @@ class Step:
 
 
 def pick_steps(hs: HarvestSettings) -> list[Step]:
-    """One pick, starting and ending at rest (swing at rest angle, gripper open)."""
-    swing, grip = hs.swing_ms_per_deg, hs.grip_ms_per_deg
+    """One pick: swing through the spear to hit it off, then return to rest.
+
+    The gripper is not moved; it stays at its rest (open) position.
+    """
+    swing = hs.swing_ms_per_deg
     return [
-        Step("SWING", hs.swing_spear_deg, swing, hs.settle_after_swing_s, "swing to the spear"),
-        Step("GRIP", hs.grip_closed_deg, grip, hs.settle_after_close_s, "close the gripper"),
-        Step("SWING", hs.swing_release_deg, swing, hs.settle_after_swing_s, "swing to release"),
-        Step("GRIP", hs.grip_open_deg, grip, hs.settle_after_open_s, "open the gripper"),
+        Step(
+            "SWING", hs.swing_spear_deg, swing, hs.settle_after_swing_s, "swing through the spear"
+        ),
         Step("SWING", hs.swing_rest_deg, swing, 0.0, "return to rest"),
     ]
 

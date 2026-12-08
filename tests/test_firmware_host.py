@@ -186,12 +186,12 @@ ACTUATOR_CORPUS = [
     b"ENABLE,10,2\n",
     b"ENABLE,11\n",
     b"SERVO,12,SWING,98,4\n",
-    b"SERVO,13,GRIP,172,3\n",
-    b"SERVO,13,GRIP,172,3\n",  # duplicate: not applied twice
+    b"SERVO,13,SWING,172,3\n",
+    b"SERVO,13,SWING,172,3\n",  # duplicate: not applied twice
     b"SERVO,14,SWING,180,0\n",
     b"SERVO,15,SWING,181,4\n",
-    b"SERVO,16,GRIP,9,3\n",  # gripper's open limit is 10
-    b"SERVO,17,GRIP,10,3\n",
+    b"SERVO,16,GRIP,9,3\n",  # no such servo
+    b"SERVO,17,SWING,10,3\n",
     b"SERVO,18,ARM,90,3\n",
     b"SERVO,19,SWING,90\n",
     b"SERVO,20,SWING,90,100\n",
@@ -239,12 +239,12 @@ def test_enable_then_move_reports_moving_then_done(host_binary):
 
 
 def test_firmware_built_without_actuators_cannot_be_enabled(host_binary):
-    out = run_firmware(host_binary, b"HELLO,1\nENABLE,1,1\nSERVO,2,GRIP,172,3\n", actuators=False)
+    out = run_firmware(host_binary, b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,170,3\n", actuators=False)
     assert _replies(out) == ["ERROR,1,ACTUATORS_DISABLED", "ERROR,2,ACTUATORS_DISABLED"]
 
 
 def test_angles_outside_the_tested_range_are_rejected(host_binary):
-    data = b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,181,4\nSERVO,3,GRIP,9,3\nSERVO,4,GRIP,10,3\n"
+    data = b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,181,4\nSERVO,3,GRIP,9,3\nSERVO,4,SWING,10,3\n"
     assert _replies(run_firmware(host_binary, data, actuators=True)) == [
         "ACK,1,OK",
         "ERROR,2,BAD_FIELD",
