@@ -205,6 +205,29 @@ BUNCH_FIELDS = (
 )
 AUTOSAVE_MS = 500  # routine edits are saved this long after the last change
 MAT_REFIT_S = 0.5  # the live view looks for the mat again this often
+ZERO_BURSTS = 3  # "Zero on this spear" averages this many bursts
+
+
+def analyze_on_mat(frames, settings: AppSettings, roi, reference: md.MatFit | None):
+    """Measure a burst against the mat.
+
+    The burst's own mat fit always comes first: the mat is in every picture, so a camera
+    that was nudged since Find mat does not matter. Only when the burst's markers cannot
+    be read (soft focus, glare) is the Find mat fit used instead, and then only if at
+    least two markers of this burst confirm that the mat has not moved.
+    """
+    m = md.analyze_mat(frames, settings, roi)
+    height, width = frames[0].shape[:2]
+    if (
+        not m.fit.valid
+        and reference is not None
+        and reference.valid
+        and (reference.image_width, reference.image_height) == (width, height)
+    ):
+        m = md.analyze_mat(frames, settings, roi, reference_fit=reference)
+    return m
+
+
 ROI_FIELDS = ("roi_x0", "roi_y0", "roi_x1", "roi_y1", "roi_image_width", "roi_image_height")
 
 
@@ -293,6 +316,9 @@ class MainWindow(QMainWindow):
         # is set). None until Find mat is pressed or a rectangle exists.
         self.mat_fit: md.MatFit | None = None
         self._mat_fit_at = 0.0
+        # The whole-picture fit of the last successful Find mat: the fallback when a
+        # burst's own markers cannot be read (see analyze_on_mat).
+        self.reference_fit: md.MatFit | None = None
         # A rectangle set on SIMULATED frames must never reach the real robot (and the
         # real one means nothing on simulated frames): demo mode starts without one and
         # writes back the rectangle it found in the settings.
@@ -588,6 +614,24 @@ class MainWindow(QMainWindow):
         form.addWidget(self.line_nudge_box, 0, 1)
         form.addWidget(QLabel("Mat magnification (0 = measure from each spear)"), 1, 0)
         form.addWidget(self.magnification_box, 1, 1)
+        self.known_height_box = QDoubleSpinBox()
+        self.known_height_box.setRange(50.0, 110.0)
+        self.known_height_box.setSingleStep(0.5)
+        self.known_height_box.setDecimals(1)
+        self.known_height_box.setSuffix(" mm")
+        self.known_height_box.setValue(80.0)
+        self.known_height_box.setMinimumWidth(130)
+        self.known_height_box.setToolTip("The true height of the spear standing on the mat.")
+        self.zero_button = QPushButton("Zero on this spear")
+        self.zero_button.setToolTip(
+            f"Stand a spear of exactly this height on the mat, then press: {ZERO_BURSTS} "
+            "bursts are measured and the 80 mm line nudge is set so that it reads its "
+            "true height. Does not light the LEDs or move the arm."
+        )
+        self.zero_button.clicked.connect(self.zero_on_known_spear)
+        form.addWidget(QLabel("Known spear height"), 2, 0)
+        form.addWidget(self.known_height_box, 2, 1)
+        form.addWidget(self.zero_button, 2, 2, Qt.AlignmentFlag.AlignLeft)
         form.setColumnStretch(2, 1)
 
         instructions = QLabel(
@@ -1132,7 +1176,7 @@ class MainWindow(QMainWindow):
     def _set_buttons_enabled(self, on: bool) -> None:
         self.detect_button.setEnabled(on)
         self.test_button.setEnabled(on)
-        for b in (self.find_mat_button, self.adjust_roi_button):
+        for b in (self.find_mat_button, self.adjust_roi_button, self.zero_button):
             b.setEnabled(on)
 
     def _camera_running(self) -> bool:
@@ -1247,6 +1291,8 @@ class MainWindow(QMainWindow):
         ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1 = (int(v) for v in roi or (0, 0, 0, 0))
         ms.roi_image_width, ms.roi_image_height = (width, height) if roi else (0, 0)
         self.mat_fit, self._mat_fit_at = None, 0.0  # the live view looks again at once
+        if roi is None:
+            self.reference_fit = None
         if not self.demo_mode:  # a simulated rectangle is not saved (see _settings_data)
             self._save_timer.start()
         self._update_status()
@@ -1255,6 +1301,7 @@ class MainWindow(QMainWindow):
         """A camera or image was just connected: a rectangle set on another picture
         size cannot be used on it."""
         self.mat_fit, self._mat_fit_at, self._mat_searched = None, 0.0, False
+        self.reference_fit = None
         ms = self.settings.mat
         if self._has_roi() and (ms.roi_image_width, ms.roi_image_height) != (width, height):
             self.log(
@@ -1283,6 +1330,7 @@ class MainWindow(QMainWindow):
             self._mat_searched = True
             if fit.valid and roi is not None:
                 self._set_roi(roi, fit.image_width, fit.image_height)
+                self.reference_fit = fit
                 self.log(
                     f"Mat found: {len(fit.marker_corners_px)}/{len(mat.MARKERS_MM)} markers, "
                     f"{fit.px_per_mat_mm:.1f} px/mm, fit RMS {fit.reprojection_rms_px:.2f} px. "
@@ -1324,6 +1372,65 @@ class MainWindow(QMainWindow):
         self._mat_searched = False
         self._set_roi(None)
         self.log("Rectangle reset: none set. Press Find mat to set it again.")
+
+    def zero_on_known_spear(self) -> None:
+        """Setup tab → Zero on this spear: set the line nudge so that the spear now on
+        the mat reads the height typed next to the button."""
+        if self.picking or not self._require_camera():
+            return
+        grabber, s, true_mm = self.grabber, self.settings, self.known_height_box.value()
+        frame = grabber.latest()
+        if frame is None:
+            return
+        roi, reference = self._roi(frame.image.shape[1], frame.image.shape[0]), self.reference_fit
+
+        def work():
+            readings = []
+            for _ in range(ZERO_BURSTS):
+                frames = [f.image for f in grabber.burst(max(1, s.detection.burst_frames))]
+                m = analyze_on_mat(frames, s, roi, reference)
+                height = m.analysis.height
+                if height is None or not m.magnification:
+                    return None, "; ".join(m.analysis.decision.reasons) or "no height measured"
+                readings.append((height.height_mm, m.magnification))
+            return readings, ""
+
+        def done(result) -> None:
+            readings, why = result
+            ms = self.settings.mat
+            if readings is None:
+                self.log(f"Zero not done, the spear could not be measured: {why}.", "ERROR")
+                return
+            heights = [h for h, _ in readings]
+            measured = float(np.median(heights))
+            k = float(np.median([k for _, k in readings]))
+            spread = max(heights) - min(heights)
+            offset = md.line_offset_from_reference(measured, true_mm, k, ms.line_offset_mm)
+            low, high = self.line_nudge_box.minimum(), self.line_nudge_box.maximum()
+            if spread > 0.5:
+                self.log(
+                    f"Zero not done: the {ZERO_BURSTS} readings differ by {spread:.2f} mm "
+                    "(more than 0.5 mm). Steady the spear and the light, then try again.",
+                    "ERROR",
+                )
+            elif not low <= offset <= high:
+                self.log(
+                    f"Zero not done: the spear reads {measured:.2f} mm, and making it read "
+                    f"{true_mm:g} mm needs a line nudge of {offset:+.2f} mm, outside "
+                    f"{low:g} to {high:g} mm. Move the mat instead, or check the height typed.",
+                    "ERROR",
+                )
+            else:
+                self.log(
+                    f"Zeroed on a {true_mm:g} mm spear: it read {measured:.2f} mm (spread "
+                    f"{spread:.2f} mm, magnification {k:.3f}). Line nudge "
+                    f"{ms.line_offset_mm:+.2f} → {offset:+.2f} mm."
+                )
+                self.line_nudge_box.setValue(offset)
+                # The box shows two decimals; keep exactly what it shows.
+                self._line_nudge_edited(self.line_nudge_box.value())
+
+        self._run(work, done, "Zero on a known spear")
 
     def _refresh_mat_boxes(self) -> None:
         ms = self.settings.mat
@@ -1382,6 +1489,7 @@ class MainWindow(QMainWindow):
         if self.busy or not self._require_camera():
             return
         grabber, s, link, stop = self.grabber, self.settings, self.link, self._arm_stop
+        reference = self.reference_fit
         override = self.steady_override.isChecked()
         info = grabber.info
         roi = self._roi(info.width, info.height) if info is not None else None
@@ -1423,7 +1531,7 @@ class MainWindow(QMainWindow):
                 waited = -waited  # negative: judged although still moving
             frames = [f.image for f in grabber.burst(max(1, s.detection.burst_frames))]
             t_captured = time.perf_counter()
-            m = md.analyze_mat(frames, s, roi)
+            m = analyze_on_mat(frames, s, roi, reference)
             return frames, m, waited, (t_captured - t0) * 1000, (time.perf_counter() - t0) * 1000
 
         self._arm_cycle = move
@@ -1438,12 +1546,12 @@ class MainWindow(QMainWindow):
         if not self.last_frames:
             self.log("No burst to re-analyse yet.", "WARN")
             return
-        frames, s = self.last_frames, self.settings
+        frames, s, reference = self.last_frames, self.settings, self.reference_fit
         roi = self._roi(frames[0].shape[1], frames[0].shape[0])
 
         def work():
             t0 = time.perf_counter()
-            m = md.analyze_mat(frames, s, roi)
+            m = analyze_on_mat(frames, s, roi, reference)
             return frames, m, None, 0.0, (time.perf_counter() - t0) * 1000
 
         self.log("Re-analysing the last burst with current parameters…")

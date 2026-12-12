@@ -218,7 +218,16 @@ def test_a_glare_stripe_down_the_stem_does_not_split_the_spear():
 def test_uncertainty_terms_are_reported_and_add_up():
     result = analyse(100.0, k=1.25, n=5).analysis
     terms = result.uncertainty_terms
-    assert set(terms) == {"tip edge", "frame spread", "magnification", "mat fit"}
+    # "alignment" and "mat level" were added: systematic terms a single burst cannot see.
+    assert set(terms) == {
+        "tip edge",
+        "frame spread",
+        "magnification",
+        "mat fit",
+        "alignment",
+        "mat level",
+    }
+    assert terms["alignment"] == AppSettings().mat.alignment_uncertainty_mm
     assert result.height.uncertainty_mm == pytest.approx(sum(terms.values()))
     # At least 2 % of the distance from the line.
     assert terms["magnification"] >= 0.02 * abs(result.height.height_mm - 80.0) > 0.3

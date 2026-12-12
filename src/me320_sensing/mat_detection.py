@@ -3,25 +3,47 @@
 NOT VALIDATED on real photos: thresholds were tuned on SIMULATED frames only.
 
 The mat (mat.py) stays in the camera's view for the whole trial, so nothing is calibrated
-beforehand: every burst finds the mat again from its six markers.
+beforehand: every burst finds the mat again from its six markers (or, given the fit from
+"Find mat", checks that the mat has not moved and falls back to it when the markers are
+hard to read).
 
 Method:
 1. Fit a homography mat-mm -> image px from the markers. With a rectangle (ROI) given,
    only the picture inside it is looked at, so the background does not matter.
-2. Rectify the mat's grey spear zone. Spear pixels = Lab distance from the zone's own
-   grey. The spear is the spear-wide object rising from the zone's bottom edge, anywhere
-   across the zone.
-3. Tip = sub-pixel half-contrast edge at the very top of the (pointed) spear.
-4. The mat is farther from the camera than the spear, so the spear hides k times its
-   own size on the mat. k comes from the stem's apparent width (the spear is 9 mm
-   wide), or from a fixed setting. Height = 80 + (line y - tip y) / k: the mat's line is
-   where the tip of an 80 mm spear appears.
-5. Colour: the spear's lightness is placed between the mat's black box and the grey
-   zone, both read from the same frame, so exposure changes cancel.
+2. Rectify the mat's grey spear zone and model its lit grey (a plane, so a lighting
+   gradient is not an object). The spear is the spear-wide object rising from the zone's
+   bottom edge, anywhere across the zone; a glare stripe that splits it is bridged.
+3. Every pixel is placed between the local grey (0) and the stem's own colour (1). Only
+   pixels clearly on the stem's side are spear; a shadow on the mat is a darker grey,
+   not the stem's colour, so it does not count, and one that cannot be told from the
+   spear makes the result UNKNOWN. The stem is followed up to its tip, whose shape must
+   be a spear's (a narrow nub widening to the stem).
+4. Tip and stem edges are the half-way crossings between the spear and what is just
+   outside it, in LINEAR light (where lens blur is symmetric), so blur does not bias
+   them. k = stem width / 9 mm (or a fixed setting) and height = 80 + (line - tip) / k:
+   the mat's line is where the tip of an 80 mm spear appears.
+5. Colour: the stem's diffuse lightness (glare left out, the camera's cast removed using
+   the grey zone) against the mat's black box, both read from the same frame.
+
+Placement (measured on SIMULATED frames, mat_sim, k 1.3, 5.6 px per mat mm, 3 frames):
+- The spear must stand wholly inside the grey zone (x 18-62 mm): measured normally with
+  its centre at x 26-54 mm, refused at 25 and 55 mm, i.e. its sides at least about 2 mm
+  from the zone's sides. Otherwise: "spear partly outside the grey zone".
+- Its base must come within 2 mm of the zone's bottom edge (3 mm and more is refused):
+  "spear does not reach the bottom of the grey zone".
+- The tip needs about 2 mm of grey above it inside the zone and the analysed rectangle
+  (tip at mat y 20.1 measured, 18.8 refused): "tip at the top edge of the analysed area".
+- A mat turned against the vertical by up to 10 degrees, or a spear leaning by up to
+  8 degrees, is measured, with the uncertainty growing to cover the error ("mat level"
+  term: how far from the line's middle the spear crosses it, times the measured tilt;
+  more than 2 degrees also warns). At 5 degrees and 10 mm from the middle the error is
+  0.7 mm (uncertainty 1.2 mm); at 8 degrees 1.2 mm (1.6 mm), which stops a pick.
+  A turned mat also moves the zone's sides, so the usable x range shrinks.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from dataclasses import dataclass, field
@@ -30,13 +52,17 @@ import cv2
 import numpy as np
 
 from me320_sensing import mat
-from me320_sensing.calibration import _detect_raw, local_px_per_mm, sheet_to_image
+from me320_sensing.calibration import local_px_per_mm, sheet_to_image
 from me320_sensing.color import (
     PatchStats,
     classify_burst,
+    diffuse_patch_stats,
+    diffuse_selection,
     lab_pixels,
+    linear_to_srgb8,
     patch_stats,
-    spear_color_stats,
+    srgb_to_linear,
+    white_balanced_lab,
 )
 from me320_sensing.config import (
     PASS_LINE_MM,
@@ -51,7 +77,6 @@ from me320_sensing.detection import (
     FrameMeasurement,
     SpearAnalysis,
     ViewGeometry,
-    _apex_row,
     _banner,
     _pt,
     _runs,
@@ -72,10 +97,15 @@ RIGHT_MARKER_IDS = frozenset(mat.MARKERS_MM) - LEFT_MARKER_IDS
 # Each column holds three markers, so four always include one from each side of the spear
 # zone: the fit never rests on one column alone.
 MIN_MARKERS = 4
+# With a reference fit, this many markers that agree with it confirm the mat is still put.
+MIN_REFERENCE_MARKERS = 2
 BASE_SOURCE = "80 mm line on the mat"
 # The printed 50 % grey reads about L* 54 when well exposed. Outside this range black or
 # white spears no longer differ from it by the foreground threshold.
 _GREY_TOO_DARK, _GREY_TOO_BRIGHT = 30.0, 78.0
+# A local background more than this far (0..1) from the grey towards the spear is
+# something dark next to the spear (a shadow), not the lit grey.
+_SHADOW_PRESENT = 0.2
 
 
 # ------------------------------------------------------------ finding the mat
@@ -91,7 +121,7 @@ class MatFit:
     image_width: int
     image_height: int
     homography: np.ndarray | None = None  # mat mm -> image px
-    marker_corners_px: dict[int, np.ndarray] = field(default_factory=dict)
+    marker_corners_px: dict[int, np.ndarray] = field(default_factory=dict)  # also if failed
     reprojection_rms_px: float | None = None
     reprojection_max_px: float | None = None
     px_per_mat_mm: float | None = None  # at the 80 mm line, middle of the spear zone
@@ -114,6 +144,69 @@ def _outline_mm(margin_mm: float = 0.0) -> np.ndarray:
     return np.array([[-m, -m], [w + m, -m], [w + m, h + m], [-m, h + m]], np.float64)
 
 
+def _aruco_detector(tolerant: bool) -> cv2.aruco.ArucoDetector:
+    params = cv2.aruco.DetectorParameters()
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    if tolerant:
+        # A soft (out of focus) or overexposed print: thresholds over a wider range of
+        # window sizes and a looser outline fit. Decoding (bits, error correction) is
+        # unchanged, so this finds no other IDs than the default detector would.
+        params.adaptiveThreshWinSizeMin = 3
+        params.adaptiveThreshWinSizeMax = 53
+        params.adaptiveThreshWinSizeStep = 6
+        params.polygonalApproxAccuracyRate = 0.06
+        params.minMarkerPerimeterRate = 0.01
+        params.perspectiveRemoveIgnoredMarginPerCell = 0.25
+    dictionary = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, mat.ARUCO_DICTIONARY_NAME))
+    return cv2.aruco.ArucoDetector(dictionary, params)
+
+
+def _detect_markers(image: np.ndarray) -> list[tuple[int, np.ndarray]]:
+    """Every marker found, as (id, corners). The default detector first; mat markers it
+    misses are looked for again with tolerant settings, then on a darkened copy (which
+    brings back markers on clipped white paper). Only IDs not already found are added,
+    and only if the extra pass sees them once."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+
+    def run(detector, img) -> list[tuple[int, np.ndarray]]:
+        corners, ids, _ = detector.detectMarkers(img)
+        ids = [] if ids is None else ids.ravel()
+        return [
+            (int(i), c.reshape(4, 2).astype(np.float64)) for c, i in zip(corners, ids, strict=True)
+        ]
+
+    found = run(_aruco_detector(False), gray)
+    darkened = (255.0 * (gray.astype(np.float32) / 255.0) ** 2.2).astype(np.uint8)
+    for img in (gray, darkened):
+        have = {i for i, _ in found}
+        if set(mat.MARKERS_MM) <= have:
+            break
+        extra = run(_aruco_detector(True), img)
+        counts: dict[int, int] = {}
+        for i, _ in extra:
+            counts[i] = counts.get(i, 0) + 1
+        found += [
+            (i, q) for i, q in extra if i in mat.MARKERS_MM and i not in have and counts[i] == 1
+        ]
+    return [(i, _refine_corners(gray, q)) for i, q in found]
+
+
+def _refine_corners(gray: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Corners refined on the LINEAR-light image. Lens blur is symmetric in linear light;
+    on the gamma-encoded image white paper bleeds into the black square, so its corners
+    come out about a third of a pixel inside it, and a fit to four markers extrapolates
+    that to over a pixel at the mat's far corners."""
+    lin = srgb_to_linear(gray) * np.float32(255.0)
+    pts = quad.astype(np.float32).reshape(-1, 1, 2).copy()
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.01)
+    cv2.cornerSubPix(lin, pts, (5, 5), (-1, -1), criteria)
+    refined = pts.reshape(4, 2).astype(np.float64)
+    # A corner the refinement dragged far (onto something else) keeps ArUco's value.
+    far = np.linalg.norm(refined - quad, axis=1) > 2.0
+    refined[far] = quad[far]
+    return refined
+
+
 def find_mat(
     image: np.ndarray, roi: Roi | None = None, settings: CalibrationSettings | None = None
 ) -> MatFit:
@@ -121,9 +214,10 @@ def find_mat(
     s = settings or CalibrationSettings()
     h_img, w_img = image.shape[:2]
     roi = _clip_roi(roi, w_img, h_img)
+    corners: dict[int, np.ndarray] = {}
 
     def failed(*problems: str, warnings: tuple[str, ...] = ()) -> MatFit:
-        return MatFit(False, problems, warnings, w_img, h_img, roi=roi)
+        return MatFit(False, problems, warnings, w_img, h_img, marker_corners_px=corners, roi=roi)
 
     x_off = y_off = 0
     search = image
@@ -132,9 +226,8 @@ def find_mat(
         if x1 - x_off < 8 or y1 - y_off < 8:
             return failed("the analysed rectangle is empty")
         search = np.ascontiguousarray(image[y_off:y1, x_off:x1])
-    corners: dict[int, np.ndarray] = {}
     duplicates, others = set(), set()
-    for marker_id, quad in _detect_raw(search):
+    for marker_id, quad in _detect_markers(search):
         if marker_id not in mat.MARKERS_MM:
             others.add(marker_id)
         elif marker_id in corners:
@@ -212,6 +305,48 @@ def default_roi(fit: MatFit, image_shape, margin_mm: float = 4.0) -> Roi | None:
     return _clip_roi((int(x0), int(y0), int(x1), int(y1)), w_img, h_img)
 
 
+def check_against_reference(
+    fresh: MatFit, reference: MatFit, tolerance_px: float
+) -> tuple[MatFit | None, str]:
+    """Decide which fit to use when a reference fit (from "Find mat") is available.
+
+    Returns (fit, note). fit is None when the mat cannot be confirmed; note is then the
+    reason, otherwise a warning ("" if none). The reference is never used blindly: it
+    needs MIN_REFERENCE_MARKERS markers of this image that agree with it.
+    """
+    again = "press Find mat again"
+    if reference.homography is None or not reference.valid:
+        return None, f"the reference mat fit is not valid: {again}"
+    if fresh.valid and fresh.outline_px is not None:
+        shift = float(np.abs(fresh.outline_px - reference.outline_px).max())
+        if shift > tolerance_px:
+            return None, (
+                f"the mat or the camera moved since Find mat (outline moved {shift:.1f} px "
+                f"> {tolerance_px:.1f} px): {again}"
+            )
+        return fresh, ""
+    seen = fresh.marker_corners_px
+    if len(seen) < MIN_REFERENCE_MARKERS:
+        return None, (
+            f"only {len(seen)} mat marker(s) readable, so the mat's position cannot be "
+            f"checked (soft focus, glare or overexposure?): {again}"
+        )
+    worst = max(
+        float(np.abs(sheet_to_image(reference.homography, mat.marker_corners_mm(i)) - q).max())
+        for i, q in seen.items()
+    )
+    if worst > tolerance_px:
+        return None, (
+            f"the mat or the camera moved since Find mat (marker moved {worst:.1f} px "
+            f"> {tolerance_px:.1f} px): {again}"
+        )
+    note = (
+        f"markers hard to read; used the Find mat fit, confirmed by {len(seen)} marker(s) "
+        f"({worst:.1f} px)"
+    )
+    return dataclasses.replace(reference, roi=fresh.roi, problems=(), warnings=(note,)), note
+
+
 # ------------------------------------------------------------ one frame
 
 
@@ -220,8 +355,12 @@ class _ZoneFrame:
     """One frame's measurement, plus what only the mat pipeline needs."""
 
     measurement: FrameMeasurement
-    grey_lightness: float = math.nan  # L* of the zone's grey in this frame
+    grey_lightness: float = math.nan  # L* of the zone's grey in this frame (cast removed)
     short_stem: bool = False  # too little stem in view for a width clear of the taper
+    tilt_deg: float = 0.0  # the stem's axis against the mat's vertical
+    soft_edges: bool = False  # the stem's sides were blurred by its own glare or lit rim
+    line_x_mm: float = math.nan  # where the stem's axis crosses the mat's line
+    grey_linear: tuple[float, float, float] | None = None  # the zone's grey, linear BGR
 
 
 def _patch_geometry(box: tuple[float, float, float, float], ppm: float) -> ViewGeometry:
@@ -241,49 +380,154 @@ def _roi_mask(shape, roi: Roi | None) -> np.ndarray:
     return mask
 
 
-def _zone_background(
-    lab: np.ndarray, valid: np.ndarray, delta_e: float
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """(colour distance from the zone's grey, grey Lab) or None if nothing is visible.
+@dataclass
+class _Zone:
+    """The rectified zone in the forms the measurement needs."""
+
+    lab: np.ndarray  # (H, W, 3) Lab
+    lin: np.ndarray  # (H, W, 3) linear BGR
+    dist: np.ndarray  # Lab distance from the local grey
+    grey: np.ndarray  # grey Lab (L* at the zone's centre)
+    grey_l: np.ndarray  # (H, W) local grey L*
+    grey_lin: np.ndarray  # (H, W, 3) local grey, linear BGR
+
+
+def _plane(values: np.ndarray, keep: np.ndarray, xx: np.ndarray, yy: np.ndarray) -> np.ndarray:
+    sample = (slice(None, None, 3), slice(None, None, 3))
+    k = keep[sample]
+    a = np.c_[np.ones(int(k.sum())), xx[sample][k], yy[sample][k]]
+    coeff, *_ = np.linalg.lstsq(a, values[sample][k].astype(np.float64), rcond=None)
+    return (coeff[0] + coeff[1] * xx + coeff[2] * yy).astype(np.float32)
+
+
+def _zone_model(view: np.ndarray, valid: np.ndarray, delta_e: float) -> _Zone | None:
+    """Lab, linear light and the lit grey of the zone; None if nothing is visible.
 
     The grey is taken from the zone itself: its median first (a spear covers well under
-    half the zone), then a plane fitted to the lightness of everything close to that, so
-    a slow lighting gradient across the mat is not mistaken for an object.
+    half the zone), then planes fitted to everything close to that, so a slow lighting
+    gradient across the mat is not mistaken for an object.
     """
     if not valid.any():
         return None
+    lab = lab_pixels(view.reshape(-1, 3)).reshape(view.shape)
+    lin = srgb_to_linear(view)
     height, width = valid.shape
     grey = np.median(lab[valid], axis=0).astype(np.float64)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     xx, yy = xx / max(width - 1, 1) - 0.5, yy / max(height - 1, 1) - 0.5
     lightness = np.full((height, width), grey[0], np.float32)
+    backdrop = valid
     dist = np.zeros((height, width), np.float32)
     for _ in range(3):
         d_l = lab[..., 0] - lightness
         dist = np.sqrt(d_l**2 + (lab[..., 1] - grey[1]) ** 2 + (lab[..., 2] - grey[2]) ** 2)
-        backdrop = valid & (dist < 0.6 * delta_e)
-        if backdrop.sum() < 200:
+        candidate = valid & (dist < 0.6 * delta_e)
+        if candidate.sum() < 200:
             break
-        sample = (slice(None, None, 3), slice(None, None, 3))
-        keep = backdrop[sample]
-        a = np.c_[np.ones(int(keep.sum())), xx[sample][keep], yy[sample][keep]]
-        coeff, *_ = np.linalg.lstsq(a, lab[..., 0][sample][keep].astype(np.float64), rcond=None)
-        lightness = (coeff[0] + coeff[1] * xx + coeff[2] * yy).astype(np.float32)
-        grey = np.array([coeff[0], *np.median(lab[backdrop][:, 1:], axis=0)])
+        backdrop = candidate
+        lightness = _plane(lab[..., 0], backdrop, xx, yy)
+        grey = np.array(
+            [float(lightness[height // 2, width // 2]), *np.median(lab[backdrop][:, 1:], axis=0)]
+        )
     dist[~valid] = 0.0
-    return dist, grey
+    if backdrop.sum() >= 200:
+        grey_lin = np.stack([_plane(lin[..., c], backdrop, xx, yy) for c in range(3)], axis=-1)
+    else:
+        grey_lin = np.broadcast_to(np.median(lin[valid], axis=0), lin.shape).astype(np.float32)
+    return _Zone(lab, lin, dist, grey, lightness, np.maximum(grey_lin, 1e-4))
 
 
-def _edge_columns(profile: np.ndarray, level: float) -> tuple[float, float] | None:
-    """Sub-pixel left and right half-contrast crossings of one row, found from the
-    outside in (so a glare stripe inside the spear does not count as an edge)."""
-    above = np.flatnonzero(profile >= level)
-    if len(above) == 0 or above[0] == 0 or above[-1] == len(profile) - 1:
+def _bridge(runs: list[tuple[int, int]], max_width: float) -> list[tuple[int, int]]:
+    """Join runs split by a gap (a glare stripe inside a spear) when the joined run is
+    still no wider than a spear and the gap is under 60 % of it."""
+    out: list[tuple[int, int]] = []
+    for lo, hi in runs:
+        if out:
+            plo, phi = out[-1]
+            span = hi - plo + 1
+            if span <= max_width and lo - phi - 1 <= 0.6 * span:
+                out[-1] = (plo, hi)
+                continue
+        out.append((lo, hi))
+    return out
+
+
+def _crossing(profile: np.ndarray, start: int, step: int, level: float) -> float | None:
+    """Sub-pixel index where `profile`, walked from `start` in direction `step` (+1/-1),
+    first drops below `level`. None if it never does inside the profile."""
+    i = start
+    n = len(profile)
+    if not 0 <= i < n or profile[i] < level:
         return None
-    i, j = int(above[0]), int(above[-1])
-    left = i - 1 + (level - profile[i - 1]) / (profile[i] - profile[i - 1])
-    right = j + (profile[j] - level) / (profile[j] - profile[j + 1])
-    return float(left), float(right)
+    while 0 <= i + step < n:
+        nxt = i + step
+        if profile[nxt] < level:
+            a, b = float(profile[i]), float(profile[nxt])
+            return i + step * (a - level) / (a - b)
+        i = nxt
+    return None
+
+
+def _edge(
+    t_row: np.ndarray,
+    inside: int,
+    step: int,
+    plateau: float,
+    outside: float,
+) -> tuple[float, float] | None:
+    """(half-way crossing, 25-75 % width) of one edge, walking outwards from `inside`."""
+    span = plateau - outside
+    if span <= 0:
+        return None
+    half = _crossing(t_row, inside, step, outside + 0.5 * span)
+    hi = _crossing(t_row, inside, step, outside + 0.75 * span)
+    lo = _crossing(t_row, inside, step, outside + 0.25 * span)
+    if half is None or hi is None or lo is None:
+        return None
+    return half, abs(lo - hi)
+
+
+@dataclass(frozen=True)
+class _Edge:
+    """One edge of the spear along a 1-D profile."""
+
+    pos: float  # sub-pixel half-way crossing
+    spread: float  # 25-75 % width of the transition, px
+    outside: float  # level taken as "outside" (0 = lit grey; more = a shadow there)
+    outside_u: float  # how spear-like (Lab, 0 grey .. 1 stem) what lies outside is
+    beyond: bool  # the crossing lies further out than blur explains: something dark adjoins
+    cut: bool  # outside the analysed area
+
+
+def _profile_edge(
+    t1: np.ndarray,
+    u1: np.ndarray,
+    ok1: np.ndarray,
+    peak: int,
+    boundary: int,
+    step: int,
+    plateau: float,
+    sigma: float,
+    win: int,
+) -> _Edge | None:
+    """Locate one edge walking from `peak` (inside the spear) in direction `step`.
+
+    What lies outside is read beyond the blur of the spear's own edge (from `boundary`,
+    the last spear pixel). The grey is level 0; a shadow there is its own level, and the
+    edge is half-way between the spear and it. None if no crossing is found.
+    """
+    n = len(t1)
+    far = boundary + step * int(math.ceil(4.0 * sigma + 2))
+    a, b = sorted((far, far + step * win))
+    if a < 0 or b >= n or not ok1[a : b + 1].all():
+        return _Edge(math.nan, math.nan, 0.0, 0.0, False, True)
+    o_t, o_u = float(np.median(t1[a : b + 1])), float(np.median(u1[a : b + 1]))
+    outside = o_t if o_t > _SHADOW_PRESENT else 0.0
+    e = _edge(t1, peak, step, plateau, outside)
+    if e is None:
+        return None
+    limit = boundary + step * (2.5 * sigma + 2.0)
+    return _Edge(e[0], e[1], outside, o_u, (e[0] - limit) * step > 0, False)
 
 
 def _measure_zone(
@@ -295,20 +539,19 @@ def _measure_zone(
     cs: ColorSettings,
 ) -> tuple[_ZoneFrame, np.ndarray | None]:
     """Measure the spear in one rectified view of the spear zone.
-    Returns the measurement and the raw spear mask (for the debug view)."""
+    Returns the measurement and the spear mask (for the debug view)."""
 
     def missing(reason: str, mask=None, **kw) -> tuple[_ZoneFrame, np.ndarray | None]:
         return _ZoneFrame(FrameMeasurement(False, reason, **kw)), mask
 
     ppm = geo.px_per_mm
-    lab = lab_pixels(view.reshape(-1, 3)).reshape(view.shape)
-    seg = _zone_background(lab, valid, ds.foreground_delta_e)
-    if seg is None:
+    zone = _zone_model(view, valid, ds.foreground_delta_e)
+    if zone is None:
         return missing("the mat's spear zone is outside the picture or the rectangle")
-    dist, grey = seg
-    raw = (dist > ds.foreground_delta_e).astype(np.uint8)
-    # Nothing is printed in the zone, so only specks of noise need removing: the opening
-    # is kept small, and the tip is found on the raw distance anyway.
+    dist, grey = zone.dist, zone.grey
+    height, width = valid.shape
+    raw = ((dist > ds.foreground_delta_e) & valid).astype(np.uint8)
+    # Nothing is printed in the zone, so only specks of noise need removing.
     k_open = max(int(round(0.7 * ppm)), 1) | 1
     opened = cv2.morphologyEx(raw, cv2.MORPH_OPEN, np.ones((k_open, k_open), np.uint8))
     kx = max(int(round(ds.glare_close_mm * ppm)), 1) | 1
@@ -316,19 +559,35 @@ def _measure_zone(
 
     # A spear is a spear-wide run of columns that is solid in the band just above the
     # bottom of the zone, which is where it comes in.
-    rows_idx = np.arange(geo.height)[:, None]
-    col_bottom = np.where(valid.any(axis=0), geo.height - 1 - np.argmax(valid[::-1], axis=0), -1)
+    rows_idx = np.arange(height)[:, None]
+    col_bottom = np.where(valid.any(axis=0), height - 1 - np.argmax(valid[::-1], axis=0), -1)
     band = max(int(round(ms.bottom_band_mm * ppm)), 2)
     edge = max(int(round(ms.bottom_margin_mm * ppm)), 1)
-    in_band = (rows_idx <= col_bottom - edge) & (rows_idx > col_bottom - edge - band)
-    filled = (closed.astype(bool) & in_band).sum(axis=0) >= 0.8 * band
-    filled &= col_bottom >= edge + band
-    candidates = [
-        (lo, hi)
-        for lo, hi in _runs(filled)
-        if ms.min_spear_width_mm * ppm <= hi - lo + 1 <= ms.max_spear_width_mm * ppm
-    ]
+    min_w, max_w = ms.min_spear_width_mm * ppm, ms.max_spear_width_mm * ppm
+
+    def band_runs(lift: int) -> list[tuple[int, int]]:
+        top = col_bottom - edge - lift
+        in_band = (rows_idx <= top) & (rows_idx > top - band)
+        filled = (closed.astype(bool) & in_band).sum(axis=0) >= 0.8 * band
+        filled &= top >= band
+        return _bridge(_runs(filled), max_w)
+
+    not_down = (
+        "spear does not reach the bottom of the grey zone: its base must be "
+        f"within about {ms.bottom_margin_mm + 1:.0f} mm of the zone's bottom edge"
+    )
+    runs = band_runs(0)
+    candidates = [(lo, hi) for lo, hi in runs if min_w <= hi - lo + 1 <= max_w]
     if not candidates:
+        side = [
+            r for r in runs if 0.25 * min_w <= r[1] - r[0] + 1 and (r[0] <= 1 or r[1] >= width - 2)
+        ]
+        if side:
+            return missing("spear partly outside the grey zone: stand it wholly on the grey", raw)
+        for lift_mm in (6.0, 12.0, 20.0, 30.0):
+            lifted = band_runs(int(round(lift_mm * ppm)))
+            if any(min_w <= hi - lo + 1 <= max_w for lo, hi in lifted):
+                return missing(not_down, raw)
         reason = "no spear rising from the bottom of the mat"
         # A spear and the grey come too close together to tell apart when the picture is
         # badly exposed, so say so: "no spear" alone would send the operator looking.
@@ -339,62 +598,301 @@ def _measure_zone(
         return missing(reason, raw)
     run_lo, run_hi = max(candidates, key=lambda r: r[1] - r[0])
     n_candidates = len(candidates)
-    # Tight, so a shadow or anything else beside the spear is not taken as part of it.
-    margin = max(int(round(0.75 * ppm)), 1)
-    strip_lo, strip_hi = max(run_lo - margin, 0), min(run_hi + margin, geo.width - 1)
+    run_w = run_hi - run_lo + 1
     bottom = int(col_bottom[run_lo : run_hi + 1].min())
-    _count, strip_labels = cv2.connectedComponents(
-        np.ascontiguousarray(closed[:, strip_lo : strip_hi + 1]), connectivity=8
-    )
-    seed = strip_labels[bottom - edge - band + 1 : bottom - edge + 1]
-    seed = seed[:, run_lo - strip_lo : run_hi - strip_lo + 1]
-    seed_ids = seed[seed > 0]
-    if len(seed_ids) == 0:
-        return missing("no spear rising from the bottom of the mat", raw)
-    comp = np.zeros(closed.shape, bool)
-    comp[:, strip_lo : strip_hi + 1] = strip_labels == np.bincount(seed_ids).argmax()
-    top_row = int(np.flatnonzero(comp.any(axis=1))[0])
     band_rows = slice(bottom - edge - band + 1, bottom - edge + 1)
+    k_rough = run_w / ppm / ms.spear_diameter_mm
 
-    q = max((run_hi - run_lo + 1) // 4, 1)
-    mid = (run_lo + run_hi) // 2
-    contrast = float(np.median(dist[band_rows, mid - q : mid + q + 1]))
-    level = 0.5 * contrast
-    tip_row = _apex_row(dist, run_lo, run_hi, top_row, level, ppm)
-    if tip_row is None:
-        return missing("tip edge not found", raw, candidates=n_candidates)
+    # The stem's own colour, from the band: spear pixels, glare (the bright tail) left out.
+    m = max(int(0.1 * run_w), 1)
+    region = (slice(band_rows.start, band_rows.stop), slice(run_lo + m, run_hi - m + 1))
+    sel = raw[region].astype(bool)
+    if sel.sum() < 10:
+        return missing("no spear rising from the bottom of the mat", raw)
+    lab_s, lin_s = zone.lab[region][sel], zone.lin[region][sel]
+    keep = diffuse_selection(lab_s[:, 0], cs.mat_dark_start_percentile, 2 * cs.mat_glare_step_l)
+    stem_lab = np.median(lab_s[keep], axis=0)
+    stem_lin = np.median(lin_s[keep], axis=0)
+    cy, cx = (band_rows.start + band_rows.stop) // 2, (run_lo + run_hi) // 2
+    grey_lab_band = np.array([zone.grey_l[cy, cx], grey[1], grey[2]])
+    axis_lab = stem_lab - grey_lab_band
+    axis_lin = stem_lin - zone.grey_lin[cy, cx]
+    if np.linalg.norm(axis_lab) < 0.75 * ds.foreground_delta_e:
+        return missing("the spear's colour is too close to the mat's grey to measure", raw)
+    # Where each pixel lies between the local grey (0) and the stem (1): u in Lab decides
+    # what is spear, t in linear light places the edges.
+    local_lab = zone.lab - np.dstack(
+        [zone.grey_l, np.full_like(zone.grey_l, grey[1]), np.full_like(zone.grey_l, grey[2])]
+    )
+    u = (local_lab @ axis_lab.astype(np.float32)) / float(axis_lab @ axis_lab)
+    t = ((zone.lin - zone.grey_lin) @ axis_lin.astype(np.float32)) / float(axis_lin @ axis_lin)
+    core = ((u >= ms.spear_core_fraction) & valid).astype(np.uint8)
+    core = cv2.morphologyEx(core, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
+    # The band's run may include a shadow beside the spear (it differs from the grey
+    # too); the spear itself is the core run within it.
+    core_band = core[band_rows].sum(axis=0) >= 0.8 * band
+    # Pieces of core are one spear when the gap between them is a glare stripe: narrow
+    # enough (as for the band above), or lighter than the grey there, which a shadow or
+    # the lit grey between two objects never is.
+    lighter = np.median(u[band_rows], axis=0) < -0.2
+    pieces: list[tuple[int, int]] = []
+    for lo, hi in _runs(core_band):
+        if pieces:
+            plo, phi = pieces[-1]
+            span = hi - plo + 1
+            gap = slice(phi + 1, lo)
+            if span <= max_w and (lo - phi - 1 <= 0.6 * span or lighter[gap].any()):
+                pieces[-1] = (plo, hi)
+                continue
+        pieces.append((lo, hi))
+    core_runs = [
+        (lo, hi) for lo, hi in pieces if hi >= run_lo and lo <= run_hi and min_w <= hi - lo + 1
+    ]
+    if not core_runs:
+        return missing("no spear rising from the bottom of the mat", raw)
+    run_lo, run_hi = max(core_runs, key=lambda r: r[1] - r[0])
+    run_w = run_hi - run_lo + 1
+    k_rough = run_w / ppm / ms.spear_diameter_mm
 
-    # Width of the cylindrical stem, clear of the tapered tip. The taper's length on the
-    # mat depends on the magnification, estimated here from the band's run width.
-    k_rough = (run_hi - run_lo + 1) / ppm / ms.spear_diameter_mm
-    stem_top = int(math.ceil(tip_row + ms.taper_mm * k_rough * ppm))
-    stem_rows = range(stem_top, bottom - edge + 1)
+    # Follow the stem up from the band, row by row, so a tilted spear stays in view.
+    half_window = 0.5 * run_w + 1.5 * ppm
+    centre = 0.5 * (run_lo + run_hi)
+    lefts: dict[int, int] = {}
+    rights: dict[int, int] = {}
+    gap, top_core = 0, None
+    widest = 0.5 * max_w + 1.5 * ppm
+    for r in range(bottom - edge, -1, -1):
+        lo = int(max(round(centre - half_window), 0))
+        hi = int(min(round(centre + half_window), width - 1))
+        cols = np.flatnonzero(core[r, lo : hi + 1])
+        if len(cols) == 0:
+            gap += 1
+            if gap > max(2, int(0.3 * ppm)):
+                break
+            continue
+        gap = 0
+        left, right = lo + int(cols[0]), lo + int(cols[-1])
+        # Spear reaching the window's side (the rim past a glare stripe, say): look as
+        # far as a spear can be wide.
+        if left == lo and lo > 0:
+            far = int(max(round(centre - widest), 0))
+            run = core[r, far : lo + 1][::-1]
+            left = lo - (int(np.argmin(run)) - 1 if not run.all() else len(run) - 1)
+        if right == hi and hi < width - 1:
+            far = int(min(round(centre + widest), width - 1))
+            run = core[r, hi : far + 1]
+            right = hi + (int(np.argmin(run)) - 1 if not run.all() else len(run) - 1)
+        lefts[r], rights[r] = left, right
+        top_core = r
+        centre = 0.5 * (lefts[r] + rights[r])
+    if top_core is None:  # in the band, but not down at the zone's bottom edge
+        return missing(not_down, raw)
+    spear_mask = np.zeros((height, width), np.uint8)
+    for r in lefts:
+        spear_mask[r, lefts[r] : rights[r] + 1] = 1
+    top_edge = (
+        "tip at the top edge of the analysed area (grey zone, rectangle or picture): "
+        "the spear is too tall to measure here"
+    )
+    above = slice(max(top_core - 3, 0), top_core)
+    if top_core < 3 or not valid[above, lefts[top_core] : rights[top_core] + 1].all():
+        return missing(top_edge, spear_mask, candidates=n_candidates)
+
+    # Tip shape: a narrow nub on top, the full stem width within a taper's length.
+    spear_px = k_rough * ppm  # rectified px per spear mm
+    nub_rows = [r for r in lefts if r <= top_core + spear_px]
+    nub_width = max(rights[r] - lefts[r] + 1 for r in nub_rows) / spear_px
+    full_rows = [r for r in sorted(lefts) if rights[r] - lefts[r] + 1 >= 0.85 * run_w]
+    taper = (full_rows[0] - top_core) / spear_px if full_rows else math.inf
+    stem_len = (bottom - edge - top_core) / spear_px
+    if nub_width > ms.max_nub_width_mm or (taper > ms.max_taper_mm and stem_len > ms.max_taper_mm):
+        return missing(
+            "the top of the object on the mat is not shaped like a spear tip (a shadow or "
+            "something else touching the tip?)",
+            spear_mask,
+            candidates=n_candidates,
+        )
+
+    # Stem edges: rows clear of the taper (or the band, if little stem is in view).
+    stem_top = int(math.ceil(top_core + ms.taper_mm * spear_px))
+    stem_rows = [r for r in range(stem_top, bottom - edge + 1) if r in lefts]
     short_stem = len(stem_rows) < 3.0 * ppm
     if short_stem:
-        stem_rows = range(band_rows.start, band_rows.stop)
-    pad = max(int(round(1.5 * ppm)), 2)
-    c0, c1 = max(strip_lo - pad, 0), min(strip_hi + pad, geo.width - 1)
-    edges = [_edge_columns(dist[r, c0 : c1 + 1], level) for r in stem_rows]
-    edges = np.array([e for e in edges if e is not None], np.float64)
-    if len(edges) < 0.5 * len(stem_rows) or len(edges) < 3:
-        return missing("stem edges not found", raw, candidates=n_candidates)
-    width_px = float(np.median(edges[:, 1] - edges[:, 0]))
-    center_col = c0 + float(np.median(edges.mean(axis=1)))
+        stem_rows = [r for r in range(band_rows.start, band_rows.stop) if r in lefts]
+    inner = max(int(round(1.5 * ppm)), 3)
+    win = max(int(round(1.0 * ppm)), 2)
+    clear = int(round(2.0 * ppm))
+    ok_rows = valid.astype(bool)
 
-    half = max(int(0.25 * width_px), 1)
-    centre = int(round(center_col))
-    stem_mask = np.zeros_like(comp)
-    cols = slice(max(centre - half, 0), min(centre + half + 1, geo.width))
-    stem_mask[stem_rows.start : stem_rows.stop, cols] = comp[stem_rows.start : stem_rows.stop, cols]
-    contours, _ = cv2.findContours(
-        comp.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    def inside(r: int, side: int) -> tuple[int, float] | None:
+        """(column where the spear is most itself near this side, its plateau level)."""
+        lft, rgt = lefts[r], rights[r]
+        mid = (lft + rgt) // 2
+        a, b = (
+            (lft, max(min(lft + inner, mid), lft))
+            if side < 0
+            else (min(max(rgt - inner, mid), rgt), rgt)
+        )
+        seg, seg_core = t[r, a : b + 1], core[r, a : b + 1]
+        if not seg_core.any():
+            return None
+        return a + int(np.argmax(seg)), float(np.percentile(seg[seg_core], 75))
+
+    # The blur: 25-75 % width of the sides where only lit grey lies beyond (1.349 sigma
+    # for a Gaussian edge). The sharper side is the honest one.
+    spreads: list[list[float]] = [[], []]
+    for r in stem_rows:
+        for j, side in enumerate((-1, 1)):
+            got = inside(r, side)
+            if got is None:
+                continue
+            b = lefts[r] if side < 0 else rights[r]
+            a2, b2 = sorted((b + side * clear, b + side * (clear + win)))
+            if a2 < 0 or b2 >= width or np.median(t[r, a2 : b2 + 1]) > _SHADOW_PRESENT:
+                continue
+            e = _edge(t[r], got[0], side, got[1], 0.0)
+            if e is not None:
+                spreads[j].append(e[1])
+    have = [np.median(v) for v in spreads if v]
+    sigma = float(np.clip(min(have) / 1.349, 0.5, 2.0 * ppm)) if have else 0.25 * ppm
+    max_spread = 1.6 * 1.349 * sigma + 1.0
+
+    # A side is "sharp" when it is one blurred step down to the grey (or half-way to a
+    # shadow); "soft" when the spear's own glare or lit rim runs into it. Soft sides are
+    # only used when there are not enough sharp ones (the width, and so k, is then less
+    # certain; the height near the 80 mm line hardly depends on it).
+    rows_found: dict[bool, list[tuple[int, float, float]]] = {True: [], False: []}
+    cut_rows = 0
+    for r in stem_rows:
+        found, sharp = [], True
+        for side in (-1, 1):
+            got = inside(r, side)
+            if got is None:
+                break
+            b = lefts[r] if side < 0 else rights[r]
+            e = _profile_edge(t[r], u[r], ok_rows[r], got[0], b, side, got[1], sigma, win)
+            if e is not None and e.cut:
+                cut_rows += 1
+                break
+            if e is None or e.outside > 0.75 * got[1]:
+                break  # no edge, or a shadow nearly as dark as the spear beside it
+            if e.beyond or e.spread > max_spread:
+                if e.outside > 0:
+                    break  # a shadow and a soft edge: cannot say where the spear ends
+                sharp = False
+            found.append(e.pos)
+        if len(found) == 2:
+            rows_found[sharp].append((r, found[1] - found[0], 0.5 * (found[0] + found[1])))
+    if cut_rows > 0.3 * max(len(stem_rows), 1):
+        return missing(
+            "spear partly outside the grey zone: stand it wholly on the grey",
+            spear_mask,
+            candidates=n_candidates,
+        )
+    need = max(3, 0.5 * len(stem_rows))
+    soft_edges = len(rows_found[True]) < need
+    chosen = rows_found[True] if not soft_edges else rows_found[True] + rows_found[False]
+    if len(chosen) < need:
+        return missing(
+            "stem edges not found (a dark shadow or glare along the stem?)",
+            spear_mask,
+            candidates=n_candidates,
+        )
+    rows_used = [r for r, _, _ in chosen]
+    widths = [w for _, w, _ in chosen]
+    centres = [c for _, _, c in chosen]
+    width_px = float(np.median(widths))
+    center_col = float(np.median(centres))
+    tilt, slope, offset = 0.0, 0.0, center_col
+    if len(rows_used) >= 5 and np.ptp(rows_used) > 0:
+        slope, offset = np.polyfit(np.asarray(rows_used, float), np.asarray(centres), 1)
+        tilt = math.degrees(math.atan(slope))
+    line_col = float(slope * geo.row(mat.LINE_Y_MM) + offset)  # where it crosses the line
+
+    # Tip: in the nub's columns (away from its rounded corners), the half-way crossing
+    # from the nub up to what is just above it.
+    probe = min(top_core + int(round(0.5 * spear_px)), max(lefts))
+    while probe not in lefts:
+        probe -= 1
+    lft, rgt = lefts[probe], rights[probe]
+    trim = min(int(math.ceil(sigma)), (rgt - lft) // 4)
+    nub_end = min(top_core + int(round(1.0 * spear_px)) + 1, height)
+    shadow_reason = (
+        "a dark shadow or object touches the spear's tip, so where the tip ends cannot be "
+        "told (light the mat evenly, or move the lamp)"
     )
-    stem_pixels = view[stem_mask]
-    color_stats = spear_color_stats(stem_pixels, cs)
-    if color_stats is None and len(stem_pixels) >= cs.min_sample_pixels:
-        # Nothing is left once clipped pixels are dropped: a light spear, overexposed.
-        # That is still a colour reading (it is certainly not black), so keep all of it.
-        color_stats = patch_stats(stem_pixels)
+    glare_reason = (
+        "glare on the spear's tip hides where it ends (shade or move the lamp, or turn the "
+        "spear so the shine is off its tip)"
+    )
+    # Just above a true tip lies the mat's grey, or a faint shadow. Anything else there
+    # that differs from the grey (the spear's own glare hiding its top, or something
+    # touching it) means the top found is not where the spear ends.
+    far = top_core - int(math.ceil(2.5 * sigma + 1))
+    # (not the zone's own printed top edge, which blurs into the paper beyond it)
+    rows_above = slice(max(far - int(round(1.5 * spear_px)), edge), max(far + 1, edge))
+    axis_col = slope * top_core + offset  # the stem's axis, carried up to the top found
+    cols_above = slice(
+        max(int(round(axis_col - 0.5 * width_px)), 0),
+        min(int(round(axis_col + 0.5 * width_px)), width - 1) + 1,
+    )
+    above = dist[rows_above, cols_above][valid[rows_above, cols_above].astype(bool)]
+    if above.size and np.mean(above > ds.foreground_delta_e) > 0.05:
+        lit = bool((u[rows_above, cols_above] < -0.2).any())  # lighter than grey: glare
+        return missing(glare_reason if lit else shadow_reason, spear_mask, candidates=n_candidates)
+    tips, tip_spreads = [], []
+    for c in range(lft + trim, rgt - trim + 1):
+        nub_core = core[top_core:nub_end, c]
+        if not nub_core.any():
+            continue  # glare on this column of the nub
+        col = t[:, c]
+        # The nub's top is level: its highest spear pixel is where every column's edge
+        # is (a column by the nub's rounded corner starts lower, but its edge does not).
+        boundary = top_core
+        seg = col[top_core:nub_end]
+        peak = top_core + int(np.argmax(seg))
+        level = float(np.percentile(seg[nub_core], 75))
+        e = _profile_edge(col, u[:, c], ok_rows[:, c], peak, boundary, -1, level, sigma, win)
+        if e is None:
+            continue
+        if e.cut:
+            return missing(top_edge, spear_mask, candidates=n_candidates)
+        if e.beyond or (e.outside > 0 and e.outside_u >= ms.shadow_max_fraction):
+            return missing(shadow_reason, spear_mask, candidates=n_candidates)
+        # Just above a true tip lies the mat's grey (or a shadow, handled above). Anything
+        # else there that differs from the grey is the spear's own glare hiding its top:
+        # the edge found would be the glare's, below the real tip.
+        tips.append(e.pos)
+        tip_spreads.append(e.spread)
+    if not tips:
+        return missing("tip edge not found", spear_mask, candidates=n_candidates)
+    # A clean tip blurs like the stem's sides; a shadow or a second edge right above it
+    # stretches the transition.
+    if float(np.median(tip_spreads)) > max_spread:
+        return missing(shadow_reason, spear_mask, candidates=n_candidates)
+    tip_row = float(np.median(tips))
+
+    # Colour: the stem's width less the blur at each side, in 12 strips across it so a
+    # glare stripe is left out whole (a broad one can leave only the rims), cast removed
+    # with the zone's grey.
+    grey_linear = tuple(float(v) for v in zone.grey_lin[cy, cx])
+    pixels, groups = [], []
+    for r, w, cc in zip(rows_used, widths, centres, strict=True):
+        half = 0.5 * w - (2.5 * sigma + 1.0)
+        a, b = int(math.ceil(cc - half)), int(math.floor(cc + half))
+        if half <= 0 or b <= a:
+            continue
+        pixels.append(view[r, a : b + 1])
+        groups.append(
+            np.clip((np.arange(a, b + 1) - (cc - half)) / (2 * half) * 12, 0, 11).astype(int)
+        )
+    color_stats = None
+    if pixels:
+        color_stats = diffuse_patch_stats(
+            np.concatenate(pixels), cs, grey_linear, np.concatenate(groups)
+        )
+    grey_wb = white_balanced_lab(linear_to_srgb8(np.asarray(grey_linear))[None], grey_linear)
+    contours, _ = cv2.findContours(spear_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     measurement = FrameMeasurement(
         found=True,
         x_mm=geo.x_mm(center_col),
@@ -406,7 +904,18 @@ def _measure_zone(
         candidates=n_candidates,
         contour=max(contours, key=cv2.contourArea) if contours else None,
     )
-    return _ZoneFrame(measurement, float(grey[0]), short_stem), raw
+    return (
+        _ZoneFrame(
+            measurement,
+            grey_lightness=float(grey_wb[0, 0]),
+            short_stem=short_stem,
+            tilt_deg=tilt,
+            soft_edges=soft_edges,
+            line_x_mm=geo.x_mm(line_col),
+            grey_linear=grey_linear,
+        ),
+        spear_mask,
+    )
 
 
 # ------------------------------------------------------------ colour
@@ -416,13 +925,20 @@ def _sample_box(
     image: np.ndarray, fit: MatFit, box, inset_mm: float, roi_mask: np.ndarray
 ) -> PatchStats | None:
     """Colour of the inside of one of the mat's boxes, or None if it is not in view."""
+    pixels = _box_pixels(image, fit, box, inset_mm, roi_mask)
+    return None if pixels is None else patch_stats(pixels)
+
+
+def _box_pixels(
+    image: np.ndarray, fit: MatFit, box, inset_mm: float, roi_mask: np.ndarray
+) -> np.ndarray | None:
     x0, y0, x1, y1 = box
     inner = (x0 + inset_mm, y0 + inset_mm, x1 - inset_mm, y1 - inset_mm)
     geo = _patch_geometry(inner, max(fit.px_per_mat_mm or 3.0, 3.0))
     seen = rectify(roi_mask, geo, fit.homography) > 0
     if seen.mean() < 0.9:
         return None
-    return patch_stats(rectify(image, geo, fit.homography)[seen])
+    return rectify(image, geo, fit.homography)[seen]
 
 
 def classify_on_mat(
@@ -434,8 +950,10 @@ def classify_on_mat(
     """Classify one frame's stem sample against the mat's black box and grey zone.
     Returns (class, confidence 0..1, reason).
 
-    f places the spear's lightness between the black box (0) and the grey zone (1).
-    Between the BLACK and NON_BLACK limits there is a deliberate gap -> UNKNOWN.
+    BLACK needs the spear about as dark as the black box (L* at most
+    mat_black_max_delta_l above it) and close to neutral (chroma of the median a*, b*).
+    f places the spear's lightness between the black box (0) and the grey zone (1);
+    between the BLACK and NON_BLACK limits there is a deliberate gap -> UNKNOWN.
     """
     s = settings
     if black is None:
@@ -447,15 +965,22 @@ def classify_on_mat(
         return (
             ColorClass.UNKNOWN,
             0.0,
-            "the mat's black box is not clearly darker than its grey zone "
-            "(box covered, glare or bad exposure)",
+            f"the mat's black box is not clearly darker than its grey zone (box L* "
+            f"{black.lab_median[0]:.0f}, grey L* {grey_lightness:.0f}, need "
+            f"{s.mat_min_reference_contrast:.0f} apart): shade glare off the box, check the "
+            "exposure, or glue a matte black PLA chip on it",
         )
-    f = (spear.lab_median[0] - black.lab_median[0]) / contrast
-    chroma = spear.chroma_median
-    detail = f"lightness {f:+.2f} of black-to-grey, C* {chroma:.1f}"
-    if f <= s.mat_black_max_fraction and chroma <= s.mat_black_max_chroma:
+    d_l = spear.lab_median[0] - black.lab_median[0]
+    f = d_l / contrast
+    chroma = float(math.hypot(spear.lab_median[1], spear.lab_median[2]))
+    detail = f"L* {d_l:+.1f} vs the black box, {f:+.2f} of black-to-grey, C* {chroma:.1f}"
+    if (
+        d_l <= s.mat_black_max_delta_l
+        and f <= s.mat_black_max_fraction
+        and chroma <= s.mat_black_max_chroma
+    ):
         margin = min(
-            (s.mat_black_max_fraction - f) / s.mat_black_max_fraction,
+            (s.mat_black_max_delta_l - d_l) / s.mat_black_max_delta_l,
             (s.mat_black_max_chroma - chroma) / s.mat_black_max_chroma,
         )
         return ColorClass.BLACK, 0.6 + 0.4 * min(margin, 1.0), detail
@@ -474,6 +999,20 @@ def nearest_reference(spear: PatchStats | None, references: dict[str, PatchStats
         return None
     lab = np.asarray(spear.lab_median)
     return min(references, key=lambda n: np.linalg.norm(lab - references[n].lab_median))
+
+
+def line_offset_from_reference(
+    measured_height_mm: float, true_height_mm: float, k: float, current_offset_mm: float = 0.0
+) -> float:
+    """The `MatSettings.line_offset_mm` that makes a spear of known height read true.
+
+    Measure a spear of known height (best: an 80.0 mm black one, at the middle of the
+    zone, several bursts averaged) with the current offset, then use the value returned.
+    A line moved by d mat mm moves every height by d / k, hence the factor k.
+    """
+    if not (math.isfinite(measured_height_mm) and math.isfinite(true_height_mm)) or k <= 0:
+        raise ValueError("need finite heights and a positive magnification")
+    return current_offset_mm + k * (true_height_mm - measured_height_mm)
 
 
 # ------------------------------------------------------------ burst analysis
@@ -504,9 +1043,14 @@ def analyze_mat(
     settings: AppSettings | None = None,
     roi: Roi | None = None,
     camera_index: int | None = None,
+    *,
+    reference_fit: MatFit | None = None,
 ) -> MatAnalysis:
     """Find the mat, measure the burst and run the shared decision function.
 
+    `reference_fit`: the fit from "Find mat". The burst's own fit is used when it agrees
+    with it; when the markers are hard to read, the reference is used if enough markers
+    confirm it; a mat that moved gives UNKNOWN.
     `camera_index` is accepted for symmetry with `detection.analyze_burst`; nothing is
     remembered between bursts, so there is no stored camera to compare it with.
     """
@@ -519,9 +1063,19 @@ def analyze_mat(
     still = np.median(np.stack(frames), axis=0).astype(np.uint8) if len(frames) >= 3 else frames[0]
     fit = find_mat(still, roi, settings.calibration)
     timings = {"find mat": (time.perf_counter() - t_start) * 1000}
+    if reference_fit is not None:
+        checked, note = check_against_reference(fit, reference_fit, ms.reference_fit_tolerance_px)
+        if checked is None:
+            failed = dataclasses.replace(fit, valid=False, problems=(note,))
+            return MatAnalysis(
+                _unknown((note,), timings=timings, warnings=fit.warnings), failed, roi
+            )
+        fit = checked
     if not fit.valid:
         return MatAnalysis(_unknown(fit.problems, timings=timings, warnings=fit.warnings), fit, roi)
 
+    # Rectified at twice the camera's scale, at most 8 px per mm (so about 1.2-1.6x at
+    # 5-6.5 px per mm): enough for sub-pixel edges, which come from interpolation anyway.
     ppm = float(np.clip(2 * fit.px_per_mat_mm, 3.0, 8.0))
     zone = _patch_geometry(mat.SPEAR_ZONE_MM, ppm)
     roi_mask = _roi_mask(still.shape, fit.roi)
@@ -570,6 +1124,12 @@ def analyze_mat(
                 f"the spear looks {width:.1f} mm wide on the mat, which is not a "
                 f"{ms.spear_diameter_mm:.0f} mm spear in front of it (magnification {k:.2f})"
             )
+        if sum(z.soft_edges for z in good) * 2 > len(good):
+            k_relative = max(k_relative, 2.5 * ms.min_magnification_uncertainty)
+            warnings.append(
+                "the stem's sides are soft (glare or a lit rim at its edge): the mat's "
+                "magnification is less certain"
+            )
         if sum(z.short_stem for z in good) * 2 > len(good):
             warnings.append(
                 "little of the stem is in view below the tip: the mat's magnification "
@@ -578,24 +1138,44 @@ def analyze_mat(
     xs = np.array([z.measurement.x_mm for z in good])
     if float(np.ptp(xs)) / k > ds.max_x_spread_mm:
         return unknown("spear moved during the burst (wait until stationary)")
+    tilt = float(np.median([z.tilt_deg for z in good]))
+    if abs(tilt) > ms.tilt_warn_deg:
+        warnings.append(
+            f"the spear stands {tilt:+.1f} degrees off the mat's vertical: level the mat "
+            "(or straighten the spear); the height is less certain away from the middle"
+        )
 
     line_y = mat.LINE_Y_MM + ms.line_offset_mm
     tips = np.array([z.measurement.tip_y_mm for z in good])
     heights = mat.REFERENCE_HEIGHT_MM + (line_y - tips) / k
     height = float(np.median(heights))
     native_px_per_spear_mm = fit.px_per_mat_mm * k
+    zone_middle = 0.5 * (mat.SPEAR_ZONE_MM[0] + mat.SPEAR_ZONE_MM[2])
     terms = {
         "tip edge": ds.edge_uncertainty_px / native_px_per_spear_mm,
         "frame spread": float(np.ptp(heights)) / 2,
         "magnification": k_relative * abs(height - mat.REFERENCE_HEIGHT_MM),
         "mat fit": (fit.reprojection_rms_px or 0.0) / native_px_per_spear_mm,
+        # Line placement and tip-shape bias: not visible in any one burst.
+        "alignment": ms.alignment_uncertainty_mm,
+        # A mat turned against the vertical puts the line too high on one side and too
+        # low on the other (about its middle, where it is zeroed); the spear's tilt on the
+        # mat shows how much (a leaning spear adds to it, so this errs on the safe side).
+        "mat level": abs(float(np.median([z.line_x_mm for z in good])) - zone_middle)
+        * math.tan(math.radians(abs(tilt)))
+        / k,
     }
     height_est = HeightEstimate(
         height, float(sum(terms.values())), len(good) / len(frames), tuple(warnings)
     )
 
-    black = references.get(mat.CHIP_LABELS[0].lower())
-    votes = [classify_on_mat(z.measurement.color_stats, black, z.grey_lightness, cs) for z in good]
+    votes = []
+    for frame, z in zip(frames, zone_frames, strict=True):
+        if not z.measurement.found:
+            continue
+        pixels = _box_pixels(frame, fit, mat.CHIP_BOXES_MM[0], ms.chip_inset_mm, roi_mask)
+        black = None if pixels is None else diffuse_patch_stats(pixels, cs, z.grey_linear)
+        votes.append(classify_on_mat(z.measurement.color_stats, black, z.grey_lightness, cs))
     voted = classify_burst(votes)
     samples = [z.measurement.color_stats for z in good if z.measurement.color_stats is not None]
     name = nearest_reference(samples[len(samples) // 2] if samples else None, references)
@@ -624,9 +1204,11 @@ def analyze_burst_on_mat(
     settings: AppSettings | None = None,
     roi: Roi | None = None,
     camera_index: int | None = None,
+    *,
+    reference_fit: MatFit | None = None,
 ) -> SpearAnalysis:
     """`analyze_mat`, returning only what `detection.analyze_burst` returns."""
-    return analyze_mat(frames, settings, roi, camera_index).analysis
+    return analyze_mat(frames, settings, roi, camera_index, reference_fit=reference_fit).analysis
 
 
 # ------------------------------------------------------------ overlay

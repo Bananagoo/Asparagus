@@ -9,10 +9,17 @@ size, k = (camera-to-mat distance) / (camera-to-spear distance). So a spear of h
 is painted with its tip at mat y = LINE_Y_MM - k * (h - 80) and its stem 9 * k mm wide,
 running down past the mat's bottom edge.
 
-What a real camera will not share (see the report in mat_detection's tests): the spear is
-a flat, evenly lit shape with no perspective of its own; blur is one Gaussian over the
-whole frame; noise is white and Gaussian; the printed colours are exact sRGB values; the
-mat is perfectly flat; there is no lens distortion and no auto-exposure.
+Optics act on light, so warping and blur happen in LINEAR light (`linear_light=True`, the
+default); the older sRGB-space blur is kept as `linear_light=False`.
+
+Options beyond the plain scene (all off by default): a shaded cylinder with a specular
+stripe, a separate blur for the spear (nearer the camera than the mat), a shadow of any
+darkness, offset and softness (also above the tip), printed-ink realism (a lighter printed
+black, another grey), exposure gain and colour cast in linear light, a leaning spear and a
+mat turned against the vertical.
+
+What a real camera will still not share: noise is white and Gaussian; the mat is
+perfectly flat; there is no lens distortion; the spear has no perspective of its own.
 """
 
 from __future__ import annotations
@@ -133,8 +140,11 @@ def _rect(canvas: np.ndarray, x0, y0, x1, y1, colour) -> None:
     _fill(canvas, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], colour)
 
 
-def _spear_outline_mm(x_mm: float, tip_y: float, k: float, width_scale: float) -> list:
-    """Spear silhouette on the mat plane, from the tip down past the canvas bottom."""
+def _spear_outline_mm(
+    x_mm: float, tip_y: float, k: float, width_scale: float, base_y: float | None = None
+) -> list:
+    """Spear silhouette on the mat plane, from the tip down past the canvas bottom (or
+    down to mat y `base_y`)."""
     left, right = [], []
     for below, width in _TIP_PROFILE_MM:
         half = 0.5 * width * k * width_scale
@@ -142,16 +152,24 @@ def _spear_outline_mm(x_mm: float, tip_y: float, k: float, width_scale: float) -
         left.append((x_mm - half, y))
         right.append((x_mm + half, y))
     half = 0.5 * SPEAR_DIAMETER_MM * k * width_scale
-    bottom = _CANVAS_Y_MM[1]
+    bottom = _CANVAS_Y_MM[1] if base_y is None else base_y
     return left + [(x_mm - half, bottom), (x_mm + half, bottom)] + right[::-1]
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _static_canvas(
-    clutter: bool, hide_markers: tuple[int, ...], cover_black_box: bool, show_mat: bool = True
+    clutter: bool,
+    hide_markers: tuple[int, ...],
+    cover_black_box: bool,
+    printed_black_l: float | None = None,
+    zone_grey_l: float | None = None,
+    mat_rotation_deg: float = 0.0,
+    black_chip_glare: float = 0.0,
+    show_mat: bool = True,
 ) -> np.ndarray:
-    """The world without a spear: surroundings, then the mat on top (`show_mat=False`:
-    the surroundings alone, as when the mat is not in the picture)."""
+    """The world without a spear: surroundings, then the mat on top (turned by
+    `mat_rotation_deg` about the middle of its 80 mm line). `show_mat=False`: the
+    surroundings alone, as when the mat is not in the picture."""
     ppm = _CANVAS_PX_PER_MM
     width = int(round((_CANVAS_X_MM[1] - _CANVAS_X_MM[0]) * ppm))
     height = int(round((_CANVAS_Y_MM[1] - _CANVAS_Y_MM[0]) * ppm))
@@ -160,9 +178,31 @@ def _static_canvas(
         _paint_clutter(canvas)
     if not show_mat:
         return canvas
-    sheet = mat.render_mat(ppm)
+    sheet = _printed(mat.render_mat(ppm), printed_black_l, zone_grey_l)
+    if black_chip_glare > 0:  # a glossy black PLA chip over the black box, glare on top
+        x0, y0, x1, y1 = mat.CHIP_BOXES_MM[0]
+        sheet[
+            int(round((y0 - 0.5) * ppm)) : int(round((y1 + 0.5) * ppm)),
+            int(round((x0 - 0.5) * ppm)) : int(round((x1 + 0.5) * ppm)),
+        ] = 28
+        glare_y1 = y0 + (y1 - y0) * black_chip_glare
+        sheet[
+            int(round(y0 * ppm)) : int(round(glare_y1 * ppm)),
+            int(round((x0 + 1) * ppm)) : int(round((x1 - 1) * ppm)),
+        ] = 205
     x0, y0 = (int(round(v + 0.5)) for v in _canvas_xy(0.0, 0.0))  # index of the first pixel
-    canvas[y0 : y0 + sheet.shape[0], x0 : x0 + sheet.shape[1]] = sheet
+    if mat_rotation_deg:
+        placed = np.zeros_like(canvas)
+        placed[y0 : y0 + sheet.shape[0], x0 : x0 + sheet.shape[1]] = sheet
+        inside = np.zeros(canvas.shape[:2], np.uint8)
+        inside[y0 : y0 + sheet.shape[0], x0 : x0 + sheet.shape[1]] = 255
+        turn = _canvas_rotation(mat_rotation_deg)
+        size = (canvas.shape[1], canvas.shape[0])
+        placed = cv2.warpAffine(placed, turn, size, flags=cv2.INTER_LINEAR)
+        inside = cv2.warpAffine(inside, turn, size, flags=cv2.INTER_LINEAR)[..., None] / 255.0
+        canvas = np.round(placed + (1 - inside) * canvas).astype(np.uint8)
+    else:
+        canvas[y0 : y0 + sheet.shape[0], x0 : x0 + sheet.shape[1]] = sheet
     q = mat.MARKER_QUIET_MM
     for marker_id in hide_markers:  # e.g. a finger or tape over the marker
         mx, my = mat.MARKERS_MM[marker_id]
@@ -172,6 +212,55 @@ def _static_canvas(
         bx0, by0, bx1, by1 = mat.CHIP_BOXES_MM[0]
         _rect(canvas, bx0 - 1, by0 - 1, bx1 + 1, by1 + 1, (150, 170, 215))
     return canvas
+
+
+def _lab_to_bgr(lightness: float, a: float = 0.0, b: float = 0.0) -> np.ndarray:
+    lab = np.array([[[lightness, a, b]]], np.float32)
+    return np.clip(cv2.cvtColor(lab, cv2.COLOR_Lab2BGR)[0, 0] * 255.0, 0, 255)
+
+
+def _printed(sheet: np.ndarray, black_l: float | None, grey_l: float | None) -> np.ndarray:
+    """Printer realism: black ink lighter than ideal (markers, line, black box) and a zone
+    grey of another lightness. None keeps the exact values."""
+    if black_l is None and grey_l is None:
+        return sheet
+    out = sheet.astype(np.float32)
+    ppm = _CANVAS_PX_PER_MM
+    if black_l is not None:
+        ink = _lab_to_bgr(black_l)
+        t = out.mean(axis=2, keepdims=True) / 255.0
+        neutral = (np.ptp(out, axis=2) < 6)[..., None]  # black/white/grey, not the colour boxes
+        out = np.where(neutral, ink + (255.0 - ink) * t, out)
+        x0, y0, x1, y1 = mat.CHIP_BOXES_MM[0]
+        i = mat.CHIP_OUTLINE_MM
+        out[
+            int(round((y0 + i) * ppm)) : int(round((y1 - i) * ppm)),
+            int(round((x0 + i) * ppm)) : int(round((x1 - i) * ppm)),
+        ] = ink
+    zx0, zy0, zx1, zy1 = mat.SPEAR_ZONE_MM
+    grey = (
+        _lab_to_bgr(grey_l) if grey_l is not None else np.full(3, mat.SPEAR_ZONE_GREY, np.float32)
+    )
+    out[
+        int(round(zy0 * ppm)) : int(round(zy1 * ppm)), int(round(zx0 * ppm)) : int(round(zx1 * ppm))
+    ] = grey
+    return np.round(out).astype(np.uint8)
+
+
+def _canvas_rotation(degrees: float) -> np.ndarray:
+    """2x3 canvas-pixel transform turning the world by `degrees` about the middle of the
+    mat's 80 mm line (positive = clockwise on screen, y down)."""
+    cx, cy = _canvas_xy(40.0, mat.LINE_Y_MM)
+    return cv2.getRotationMatrix2D((cx, cy), -degrees, 1.0)
+
+
+def _turn_mm(points, degrees: float, pivot: tuple[float, float]) -> list[tuple[float, float]]:
+    if not degrees:
+        return list(points)
+    a = math.radians(degrees)
+    c, s = math.cos(a), math.sin(a)
+    px, py = pivot
+    return [(px + c * (x - px) - s * (y - py), py + s * (x - px) + c * (y - py)) for x, y in points]
 
 
 def _paint_clutter(canvas: np.ndarray) -> None:
@@ -209,6 +298,56 @@ def _colour(colour) -> tuple[int, int, int]:
     return tuple(int(v) for v in colour)
 
 
+def _to_linear(bgr: np.ndarray) -> np.ndarray:
+    v = np.asarray(bgr, np.float32) / 255.0
+    return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def _to_srgb(linear: np.ndarray) -> np.ndarray:
+    """Linear light -> sRGB 0..255 float; values above 1 stay above 255 (clipped later)."""
+    v = np.maximum(linear, 0.0)
+    return (
+        255.0 * np.where(v <= 0.0031308, 12.92 * v, 1.055 * np.power(v, 1 / 2.4) - 0.055)
+    ).astype(np.float32)
+
+
+def _shaded_colour(
+    colour, axis_point, axis_angle_deg, tip_y, k, width_scale, shape, shading, specular, light
+) -> np.ndarray:
+    """Per-pixel LINEAR colour of a lit spear on the canvas: Lambert shading across it
+    and a specular stripe (strength, Phong exponent), each relative to the local width
+    (so the nub has its own, narrower stripe). Face-on it has the given colour."""
+    rows, cols = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float32)
+    x_mm = (cols + 0.5) / _CANVAS_PX_PER_MM + _CANVAS_X_MM[0]
+    y_mm = (rows + 0.5) / _CANVAS_PX_PER_MM + _CANVAS_Y_MM[0]
+    a = math.radians(axis_angle_deg)
+    # Across and along the axis (it runs up from the base point, turned by a).
+    across = (x_mm - axis_point[0]) * math.cos(a) + (y_mm - axis_point[1]) * math.sin(a)
+    along = -(x_mm - axis_point[0]) * math.sin(a) + (y_mm - axis_point[1]) * math.cos(a)
+    below = (along - (tip_y - axis_point[1])) / k  # spear mm below the tip
+    depths = [d for d, _ in _TIP_PROFILE_MM]
+    widths = [w for _, w in _TIP_PROFILE_MM]
+    half = 0.5 * k * width_scale * np.interp(below, depths, widths, left=widths[0], right=9.0)
+    u = np.clip(across / half, -1.0, 1.0)
+    nz = np.sqrt(np.clip(1.0 - u * u, 0.0, 1.0))
+    to_light = np.asarray(light, np.float64)
+    to_light = to_light / np.linalg.norm(to_light)
+    albedo = _to_linear(np.asarray(colour, np.float32))
+    shade = np.ones_like(u)
+    if shading:
+        amb, kd = 0.35, 0.65
+        shade = (amb + kd * np.clip(u * to_light[0] + nz * to_light[2], 0, None)) / (
+            amb + kd * max(to_light[2], 0.0)
+        )
+    out = albedo[None, None, :] * shade[..., None]
+    if specular:
+        strength, power = specular
+        h = to_light + np.array([0.0, 0.0, 1.0])
+        h /= np.linalg.norm(h)
+        out = out + (strength * np.clip(u * h[0] + nz * h[2], 0, None) ** power)[..., None]
+    return out.astype(np.float32)
+
+
 def render_clean(
     height_mm: float | None = 85.0,
     colour="black",
@@ -226,34 +365,120 @@ def render_clean(
     cover_black_box: bool = False,
     width_scale: float = 1.0,
     size: tuple[int, int] = FRAME_SIZE,
+    linear_light: bool = True,
+    blur_spear_px: float | None = None,
+    shading: bool = False,
+    specular: tuple[float, float] | None = None,
+    light: tuple[float, float, float] = (0.3, -0.6, 0.75),
+    shadow_darkness: float | None = None,
+    shadow_offset_mm: tuple[float, float] | None = None,
+    shadow_softness_mm: float = 1.0,
+    printed_black_l: float | None = None,
+    zone_grey_l: float | None = None,
+    exposure: float = 1.0,
+    cast: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    lean_deg: float = 0.0,
+    mat_rotation_deg: float = 0.0,
+    black_chip_glare: float = 0.0,
+    spear_base_mm: float | None = None,
     show_mat: bool = True,
 ) -> np.ndarray:
     """One noise-free frame as float32 BGR (0..255, not yet clipped). `height_mm=None`
-    leaves the mat empty; `show_mat=False` leaves the mat out of the picture."""
-    canvas = _static_canvas(clutter, tuple(sorted(hide_markers)), cover_black_box, show_mat).copy()
+    leaves the mat empty; `show_mat=False` leaves the mat out of the picture.
+
+    linear_light: warp and blur in linear light, as a lens does (False: in sRGB, as
+    before). blur_spear_px: the spear's own blur (it is nearer the camera than the mat);
+    None blurs everything with blur_px. shading / specular=(strength, exponent) / light
+    (direction towards the light; x right, y down, z towards the camera): a lit
+    cylinder instead of a flat shape. shadow_darkness (0..1) / shadow_offset_mm (on the
+    mat; negative y = up, above the tip) / shadow_softness_mm: the spear's shadow on
+    the mat (shadow=True alone keeps the old soft 25 % shadow up and to the right).
+    printed_black_l / zone_grey_l: L* of the printed black and of the zone's grey.
+    exposure / cast: gains in linear light (cast per B, G, R channel); brightness,
+    white_balance and gradient act on the sRGB values, as before. lean_deg: the spear
+    leans (positive = top to the right). mat_rotation_deg: the mat is turned against
+    the vertical about the middle of its line (positive = clockwise on screen).
+    black_chip_glare: a glossy black PLA chip covers the black box, this fraction of it
+    (from the top) in glare. spear_base_mm: the spear ends at this mat y (None: it runs
+    past the bottom of the picture).
+    """
+    canvas = _static_canvas(
+        clutter,
+        tuple(sorted(hide_markers)),
+        cover_black_box,
+        printed_black_l,
+        zone_grey_l,
+        float(mat_rotation_deg),
+        float(black_chip_glare),
+        show_mat,
+    ).copy()
+    layered = blur_spear_px is not None
+    shaded = shading or specular is not None
+    spear_alpha = spear_colour = None
     if height_mm is not None:
         k = magnification
-        outline = _spear_outline_mm(x_mm, tip_y_mm(height_mm, k), k, width_scale)
-        if shadow:  # the spear's soft shadow on the mat, up and to the right of it
+        base = (x_mm, mat.OUTLINE_MM[1])
+        outline = _turn_mm(
+            _spear_outline_mm(x_mm, tip_y_mm(height_mm, k), k, width_scale, spear_base_mm),
+            lean_deg,
+            base,
+        )
+        darkness = shadow_darkness if shadow_darkness is not None else (0.25 if shadow else 0.0)
+        if darkness > 0:  # the spear's shadow on the mat
+            if shadow_offset_mm is None:  # up and to the right of it
+                shadow_offset_mm = (0.7 * SPEAR_DIAMETER_MM * k, -1.5 * k)
+            dx, dy = shadow_offset_mm
             shade = np.zeros(canvas.shape[:2], np.float32)
-            offset = 0.7 * SPEAR_DIAMETER_MM * k
-            alpha, rows, cols = _coverage(
-                canvas.shape, [(x + offset, y - 1.5 * k) for x, y in outline]
-            )
+            alpha, rows, cols = _coverage(canvas.shape, [(x + dx, y + dy) for x, y in outline])
             shade[rows, cols] = alpha
             x0, y0 = (int(round(v + 0.5)) for v in _canvas_xy(0.0, 0.0))
             x1, y1 = (int(round(v + 0.5)) for v in _canvas_xy(*mat.OUTLINE_MM))
             on_mat = np.zeros_like(shade)
             on_mat[y0:y1, x0:x1] = 1.0  # a shadow falls on the mat, not on the far wall
-            shade = cv2.GaussianBlur(shade * on_mat, (0, 0), 1.0 * _CANVAS_PX_PER_MM)
-            canvas = (canvas * (1.0 - 0.25 * shade[..., None])).astype(np.uint8)
-        _paint(canvas, outline, _colour(colour))
+            if shadow_softness_mm > 0:
+                shade = cv2.GaussianBlur(
+                    shade * on_mat, (0, 0), shadow_softness_mm * _CANVAS_PX_PER_MM
+                )
+            else:
+                shade = shade * on_mat
+            if linear_light:
+                lin = _to_linear(canvas) * (1.0 - darkness * shade[..., None])
+                canvas = np.clip(np.round(_to_srgb(lin)), 0, 255).astype(np.uint8)
+            else:
+                canvas = (canvas * (1.0 - darkness * shade[..., None])).astype(np.uint8)
+        if layered or shaded:
+            alpha, rows, cols = _coverage(canvas.shape, outline)
+            spear_alpha = np.zeros(canvas.shape[:2], np.float32)
+            spear_alpha[rows, cols] = alpha
+            if shaded:
+                spear_colour = _shaded_colour(
+                    _colour(colour),
+                    base,
+                    lean_deg,
+                    tip_y_mm(height_mm, k),
+                    k,
+                    width_scale,
+                    canvas.shape[:2],
+                    shading,
+                    specular,
+                    light,
+                )
+            else:
+                spear_colour = np.broadcast_to(
+                    _to_linear(np.asarray(_colour(colour), np.float32)), canvas.shape
+                ).astype(np.float32)
+            if not layered:  # paint it now, blur it with everything else
+                lin = _to_linear(canvas)
+                lin += spear_alpha[..., None] * (spear_colour - lin)
+                canvas = np.clip(np.round(_to_srgb(lin)), 0, 255).astype(np.uint8)
+                spear_alpha = None
+        else:
+            _paint(canvas, outline, _colour(colour))
         if glare:  # specular stripe down the stem
             stripe_x = x_mm - 0.18 * SPEAR_DIAMETER_MM * k
             half = 0.06 * SPEAR_DIAMETER_MM * k
             top = tip_y_mm(height_mm, k) + 12.0 * k
             _rect(canvas, stripe_x - half, top, stripe_x + half, _CANVAS_Y_MM[1], (235, 235, 235))
-    canvas = cv2.GaussianBlur(canvas, (0, 0), 0.6)  # limits aliasing in the down-scaling warp
     ppm = _CANVAS_PX_PER_MM
     canvas_to_mat = np.array(  # inverse of _canvas_xy
         [
@@ -262,16 +487,41 @@ def render_clean(
             [0, 0, 1.0],
         ]
     )
-    frame = cv2.warpPerspective(
-        canvas,
-        true_homography() @ canvas_to_mat,
-        size,
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=_BACKGROUND_BGR,
-    ).astype(np.float32)
-    if blur_px > 0:
-        frame = cv2.GaussianBlur(frame, (0, 0), blur_px)
+    warp = true_homography() @ canvas_to_mat
+
+    def to_frame(layer: np.ndarray, border) -> np.ndarray:
+        layer = cv2.GaussianBlur(layer, (0, 0), 0.6)  # limits aliasing in the down-scaling warp
+        return cv2.warpPerspective(
+            layer,
+            warp,
+            size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=border,
+        ).astype(np.float32)
+
+    def blur(img: np.ndarray, sigma: float) -> np.ndarray:
+        return cv2.GaussianBlur(img, (0, 0), sigma) if sigma > 0 else img
+
+    if linear_light:
+        bg = tuple(float(v) for v in _to_linear(np.asarray(_BACKGROUND_BGR, np.float32)))
+        frame = blur(to_frame(_to_linear(canvas), bg), blur_px)
+        if spear_alpha is not None:
+            a = blur(to_frame(spear_alpha, 0.0), blur_spear_px)
+            c = blur(
+                to_frame(spear_colour * spear_alpha[..., None], (0.0, 0.0, 0.0)), blur_spear_px
+            )
+            frame = frame * (1.0 - a[..., None]) + c
+        frame = frame * (exposure * np.asarray(cast, np.float32))
+        frame = _to_srgb(frame)
+    else:
+        frame = blur(to_frame(canvas, _BACKGROUND_BGR), blur_px)
+        if spear_alpha is not None:
+            a = blur(to_frame(spear_alpha, 0.0), blur_spear_px)
+            c8 = _to_srgb(spear_colour)
+            c = blur(to_frame(c8 * spear_alpha[..., None], (0.0, 0.0, 0.0)), blur_spear_px)
+            frame = frame * (1.0 - a[..., None]) + c
+        frame = frame * (exposure * np.asarray(cast, np.float32))
     frame *= brightness * np.asarray(white_balance, np.float32)
     if gradient:
         ramp = np.linspace(1.0 - gradient / 2, 1.0 + gradient / 2, size[0], dtype=np.float32)

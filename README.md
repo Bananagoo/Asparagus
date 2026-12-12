@@ -158,14 +158,16 @@ the spear stands, and six **colour boxes** at the top (black first).
   spear enters the grey zone from its bottom edge).
 - Keep all six markers in view, with nothing over them.
 - Check it: an 80.0 mm black spear must read **REJECT** with a red height LED, and an
-  82.5 mm one **ELIGIBLE**. If the readings are all off by the same amount, use the
-  **80 mm line nudge** on the Setup tab.
+  82.5 mm one **ELIGIBLE**. If the readings are all off by the same amount, stand the
+  80.0 mm spear on the mat and press **Zero on this spear** on the Setup tab (it sets the
+  **80 mm line nudge** for you).
 
 **Magnification.** The mat is farther from the camera than the spear, so the spear looks
 bigger on it by a factor k = (camera-to-mat distance) / (camera-to-spear distance). By
 default the app measures k from each spear's width (spears are 9 mm wide). Once both
-distances are measured, k can be typed in on the Setup tab (**Mat magnification**), and a
-mat with ticks spaced for that k can be printed:
+distances are measured, type k in on the Setup tab (**Mat magnification**): this is
+recommended, because glare along the side of a spear makes it look narrower and so
+throws off a k measured from its width. A mat with ticks spaced for that k can be printed:
 
 ```bash
 uv run python -m me320_sensing.mat OUT.pdf --magnification K
@@ -196,6 +198,14 @@ top bar always shows the Camera, Mat and Arduino status, the **Arm enabled** box
   mat is found inside it. **Reset rectangle** forgets it.
 - **80 mm line nudge** (mm, + moves the line down the mat) and **Mat magnification**
   (0 = measure from each spear). Both are saved by themselves.
+- **Known spear height** and **Zero on this spear**: with a spear of exactly that height
+  standing on the mat, three bursts are measured and the line nudge is set so that it
+  reads true. Nothing changes if the spear cannot be measured, the three readings
+  disagree by more than 0.5 mm, or the nudge needed is more than 5 mm. It does not light
+  the LEDs or move the arm.
+- If a detection cannot read the mat's markers (soft focus, glare), it uses the position
+  from the last **Find mat**, but only if at least two markers confirm the mat has not
+  moved. Otherwise the result is UNKNOWN and says to press Find mat again.
 - The tab title gets a ✓ once the mat is found.
 
 ### Tab 2: Testing
@@ -369,7 +379,7 @@ command-line tools still use them (`--calibrate-image`, `--analyze-demo`,
 ## 11. Development: tests and lint
 
 ```bash
-uv run pytest                     # 675 offline tests, 3-4 minutes on an idle laptop; GUI tests offscreen
+uv run pytest                     # 730 offline tests, 3-4 minutes on an idle laptop; GUI tests offscreen
 uv run ruff check src tests       # lint
 uv run ruff format --check src tests
 ```
@@ -400,11 +410,14 @@ direction captions; the line placement.
 
 **Known weak spots** (expect trouble here first):
 
-- **Hard shadows near the tip** can be taken for spear, reading the spear taller.
-- **Broad glare on a glossy black spear** can make it look lighter than black (UNKNOWN,
-  or not black).
-- **Nearly-black colours** (dark grey, dark blue, brown) may read unsure, or in the worst
-  case black.
+- **Hard shadows near the tip**: the app now refuses (UNKNOWN) when something dark that
+  is not spear-coloured sits right at the tip, so expect UNKNOWN, not a wrong height.
+- **Glare covering the tip of a glossy black spear** hides where it ends: UNKNOWN.
+- **Glare along the side of a spear** makes it look narrower. With **Mat magnification**
+  left at 0 this can read the spear up to about 0.5 mm too tall in simulation (more on
+  light colours). Type the magnification in to remove this.
+- **Nearly-black colours**: a neutral dark grey only slightly lighter than the mat's
+  black box is still called black. Dark blue, brown and green read unsure or not black.
 - **The 80 mm line is placed by eye** when the mat is mounted: any error is a fixed
   offset on every reading until it is removed with the line nudge.
 - **Auto exposure is not locked**: the camera may change brightness between frames. The

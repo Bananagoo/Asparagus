@@ -46,9 +46,16 @@ Keep a finger near **Esc** (STOP ARM) whenever a motor is powered. Background:
 - [ ] An **82.5 mm** black spear reads **ELIGIBLE**.
 - [ ] 10 readings (Testing tab, Space) of each spear at **left, centre and right** of the
       grey zone. Write the heights down. The two groups should be about **2.5 mm apart**.
-- [ ] If both groups are off by the same amount, set the **80 mm line nudge** (Setup tab)
-      to remove it, then repeat a few readings. *Groups not 2.5 mm apart, or scattered by
-      more than about 1 mm: note it, do not pick yet.*
+- [ ] If both groups are off by the same amount: stand the **80.0 mm** black spear at
+      the centre of the grey zone, check **Known spear height** says 80.0 (Setup tab) and
+      press **Zero on this spear**. The line nudge is set for you. Repeat a few readings
+      of both spears. *Groups not 2.5 mm apart, or scattered by more than about 1 mm:
+      note it, do not pick yet.*
+- [ ] Measure with a ruler: camera lens to the spear, and camera lens to the mat. Divide
+      mat distance by spear distance and type it into **Mat magnification** (Setup tab),
+      then press **Zero on this spear** again. *This stops glare on the side of a spear
+      from changing the height reading. Leave it at 0 only if the distances cannot be
+      measured.*
 
 ## 5. Colour check
 

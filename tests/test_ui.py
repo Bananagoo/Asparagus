@@ -1973,9 +1973,10 @@ def test_the_live_view_dims_everything_outside_the_rectangle():
     w = mat_window("empty-mat")
     try:
         frame = w.grabber.latest().image
+        before = frame.copy()
         x0, y0, x1, y1 = w._roi(720, 1280)
         shown = w._live_overlay(frame, w._roi(720, 1280))
-        assert shown is not frame and np.array_equal(frame, w.grabber.latest().image)
+        assert shown is not frame and np.array_equal(frame, before)  # the frame is untouched
         outside = np.ones(frame.shape[:2], bool)
         outside[y0 - 2 : y1 + 2, x0 - 2 : x1 + 2] = False
         outside[:80] = False  # the banner area is not judged
@@ -2473,3 +2474,112 @@ def test_closing_when_idle_does_not_ask(isolated):
     w = make_window()
     w.close()
     assert isolated == []
+
+
+# ------------------------------------------------ Find mat fallback, zero on a spear
+
+
+def _burst(shift_px=0, **scene):
+    import numpy as np
+
+    from me320_sensing import mat_sim
+
+    clean = mat_sim.render_clean(height_mm=82.5, colour="black", **scene)
+    frames = [mat_sim.add_noise(clean, 2.0, seed) for seed in range(3)]
+    return [np.roll(f, shift_px, axis=1) for f in frames]
+
+
+def _whole_picture_fit(frames):
+    from me320_sensing import mat_detection as md
+
+    fit = md.find_mat(frames[0], None, AppSettings().calibration)
+    assert fit.valid
+    return fit
+
+
+def test_a_burst_with_unreadable_markers_falls_back_on_the_find_mat_fit():
+    reference = _whole_picture_fit(_burst())
+    hidden = _burst(hide_markers=(20, 21, 22, 23))  # two markers left: no fit of its own
+    alone = ui.analyze_on_mat(hidden, AppSettings(), None, None)
+    assert not alone.fit.valid and alone.analysis.height is None
+    helped = ui.analyze_on_mat(hidden, AppSettings(), None, reference)
+    assert helped.analysis.height.height_mm == pytest.approx(82.5, abs=0.3)
+    assert helped.analysis.decision.decision is Decision.ELIGIBLE
+
+
+def test_the_find_mat_fit_is_not_used_when_the_mat_has_moved_since():
+    reference = _whole_picture_fit(_burst())
+    moved = _burst(shift_px=8, hide_markers=(20, 21, 22, 23))
+    m = ui.analyze_on_mat(moved, AppSettings(), None, reference)
+    assert m.analysis.height is None
+    assert m.analysis.decision.decision is Decision.UNKNOWN
+    assert "press Find mat again" in " ".join(m.analysis.decision.reasons)
+
+
+def test_a_nudged_camera_does_not_matter_while_the_markers_are_readable():
+    reference = _whole_picture_fit(_burst())
+    m = ui.analyze_on_mat(_burst(shift_px=8), AppSettings(), None, reference)
+    assert m.fit.valid
+    assert m.analysis.height.height_mm == pytest.approx(82.5, abs=0.3)
+    assert m.analysis.decision.decision is Decision.ELIGIBLE
+
+
+def test_find_mat_keeps_its_fit_for_the_fallback_until_the_rectangle_is_reset():
+    w = connected_demo_window()
+    try:
+        assert w.reference_fit is None
+        find_mat(w)
+        assert w.reference_fit is not None and w.reference_fit.valid
+        assert w.reference_fit.roi is None  # found in the whole picture
+        w.reset_roi_button.click()
+        assert w.reference_fit is None
+    finally:
+        w.close()
+
+
+def test_zero_on_a_known_spear_sets_the_line_nudge_and_saves_it(tmp_path):
+    import json
+
+    w = mat_window("black-80")
+    try:
+        w.line_nudge_box.setValue(2.5)  # the 80 mm spear now reads about 82 mm
+        assert detected(w).height.height_mm == pytest.approx(82.0, abs=0.2)
+        assert w.known_height_box.value() == 80.0
+        sent = len(w.link.sent) if hasattr(w.link, "sent") else None
+        w.zero_button.click()
+        assert wait(lambda: not w.busy and "Zeroed on a 80 mm spear" in w.log_panel.toPlainText())
+        assert w.settings.mat.line_offset_mm == pytest.approx(0.0, abs=0.2)
+        assert w.line_nudge_box.value() == w.settings.mat.line_offset_mm
+        if sent is not None:
+            assert len(w.link.sent) == sent  # no LEDs, no arm
+        w.last_analysis = None
+        again = detected(w)
+        assert again.height.height_mm == pytest.approx(80.0, abs=0.15)
+        assert again.decision.decision is Decision.REJECT
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)
+        assert json.loads(saved.read_text())["mat"]["line_offset_mm"] == w.line_nudge_box.value()
+    finally:
+        w.close()
+
+
+def test_zero_changes_nothing_when_no_spear_can_be_measured():
+    w = mat_window("empty-mat")
+    try:
+        w.line_nudge_box.setValue(1.0)
+        w.zero_button.click()
+        assert wait(lambda: not w.busy and "Zero not done" in w.log_panel.toPlainText())
+        assert w.settings.mat.line_offset_mm == 1.0
+    finally:
+        w.close()
+
+
+def test_zero_refuses_an_offset_larger_than_the_nudge_allows():
+    w = mat_window("black-100")
+    try:
+        w.zero_button.click()  # a 100 mm spear declared to be 80 mm: 25 mat mm off
+        assert wait(lambda: not w.busy and "Zero not done" in w.log_panel.toPlainText())
+        assert "outside -5 to 5 mm" in w.log_panel.toPlainText()
+        assert w.settings.mat.line_offset_mm == 0.0
+    finally:
+        w.close()

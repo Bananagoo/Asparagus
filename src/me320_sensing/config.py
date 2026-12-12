@@ -137,6 +137,14 @@ class ColorSettings:
     mat_black_max_chroma: float = 15.0
     mat_nonblack_min_fraction: float = 0.60  # 0.45..0.60 is a deliberate UNKNOWN gap
     mat_min_reference_contrast: float = 15.0  # grey L* minus black L*; less = unusable
+    # BLACK also needs the spear's diffuse L* within this much of the black reference's
+    # (the printed box, or a black PLA chip glued over it). Real black PLA is as dark as
+    # printed black or darker; a dark grey or dark coloured spear is clearly lighter.
+    mat_black_max_delta_l: float = 8.0
+    # Diffuse lightness of the stem and of the black box: start at this percentile of
+    # their L* (below any glare) and keep everything up to mat_glare_step_l above it.
+    mat_dark_start_percentile: float = 10.0
+    mat_glare_step_l: float = 6.0
 
 
 @dataclass
@@ -167,6 +175,23 @@ class MatSettings:
     roi_y1: int = 0
     roi_image_width: int = 0
     roi_image_height: int = 0
+    # Systematic allowance added to every reported height uncertainty: placing the 80 mm
+    # line (by eye, or by "zero on a known spear") and the tip finder's shape bias. Random
+    # terms do not cover these. Lower it only after zeroing on known spears.
+    alignment_uncertainty_mm: float = 0.3
+    # Spear pixels must be at least this far from the grey towards the stem's own colour
+    # (0 = grey, 1 = stem, measured in Lab). Between this and shadow_max_fraction a pixel
+    # could be either spear or a dark shadow on the mat.
+    spear_core_fraction: float = 0.8
+    shadow_max_fraction: float = 0.45
+    # Tip shape: the top of a spear is a nub no wider than this (spear mm) ...
+    max_nub_width_mm: float = 5.5
+    # ... and the stem's full width is reached within this far below the tip (spear mm).
+    max_taper_mm: float = 22.0
+    # A spear tilted against the mat's vertical by more than this gets a warning.
+    tilt_warn_deg: float = 2.0
+    # With a mat found earlier (reference_fit): outline corners may differ by at most this.
+    reference_fit_tolerance_px: float = 3.0
 
 
 @dataclass
