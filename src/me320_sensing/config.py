@@ -126,6 +126,34 @@ class ColorSettings:
     glare_keep_percentile: float = 70.0  # drop the brightest 30 % (specular highlights)
     require_backdrop_reference: bool = True  # no lighting reference => colour UNKNOWN
     max_lighting_gain: float = 1.5  # backdrop brighter/darker than this => UNKNOWN
+    # Calibration mat: the spear's lightness is placed between the mat's black box (0)
+    # and its grey spear zone (1), both read from the same frame as the spear.
+    mat_black_max_fraction: float = 0.45  # at most this far from black towards the grey
+    mat_black_max_chroma: float = 15.0
+    mat_nonblack_min_fraction: float = 0.60  # 0.45..0.60 is a deliberate UNKNOWN gap
+    mat_min_reference_contrast: float = 15.0  # grey L* minus black L*; less = unusable
+
+
+@dataclass
+class MatSettings:
+    """Measuring against the calibration mat behind the spear (mat.py). EXPERIMENTAL
+    defaults, tuned on simulated frames only."""
+
+    spear_diameter_mm: float = 9.0  # measured on the robot; sets the mat's magnification
+    # Camera-to-mat distance / camera-to-spear distance. 0 = measure it from each
+    # spear's width; a value above 0 fixes it (use once the distances are known).
+    mat_magnification: float = 0.0
+    min_magnification: float = 0.9  # a measured value outside this range is refused
+    max_magnification: float = 2.2
+    min_magnification_uncertainty: float = 0.02  # relative; floor for the width-based value
+    line_offset_mm: float = 0.0  # mat mm; + moves the 80 mm line down the mat (fine nudge)
+    min_spear_width_mm: float = 6.0  # apparent width on the mat: 9 mm times 1..2
+    max_spear_width_mm: float = 22.0
+    bottom_band_mm: float = 8.0  # a spear is solid in this band above the zone's bottom
+    bottom_margin_mm: float = 2.0  # rows right at the mat's cut edge are not trusted
+    taper_mm: float = 15.0  # spear mm below the tip left out of the width measurement
+    chip_inset_mm: float = 2.0  # colour boxes are sampled this far inside their outline
+    roi_margin_mm: float = 4.0  # the automatic rectangle is the mat plus this much
 
 
 @dataclass
@@ -187,5 +215,6 @@ class AppSettings:
     detection: DetectionSettings = field(default_factory=DetectionSettings)
     color: ColorSettings = field(default_factory=ColorSettings)
     decision: DecisionSettings = field(default_factory=DecisionSettings)
+    mat: MatSettings = field(default_factory=MatSettings)
     harvest: HarvestSettings = field(default_factory=HarvestSettings)
     serial: SerialSettings = field(default_factory=SerialSettings)

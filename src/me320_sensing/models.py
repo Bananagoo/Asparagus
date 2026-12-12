@@ -35,6 +35,9 @@ class ColorEstimate:
     color: ColorClass
     confidence: float  # 0..1
     warnings: tuple[str, ...] = ()
+    # Nearest colour reference on the calibration mat ("yellow", ...). For display only:
+    # it never changes `color`. None when there are no named references.
+    name: str | None = None
 
 
 @dataclass(frozen=True)
