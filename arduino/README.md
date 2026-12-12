@@ -1,29 +1,28 @@
 # Arduino Uno firmware (V1)
 
-`me320_harvester/` is the sketch for the Arduino Uno. It receives result packets from
-the laptop over USB serial, acknowledges them, and shows them on an **optional** 16×2
-LCD. The protocol is specified in [`../docs/SERIAL_PROTOCOL.md`](../docs/SERIAL_PROTOCOL.md).
+`me320_harvester/` is the sketch for the Arduino Uno. It carries out the laptop's commands
+over USB serial: the two status LEDs, the three servos (swing D11, gripper D12, buncher
+D10) and an **optional** 16×2 LCD. The laptop decides everything, including the order of
+the pick moves. The protocol is specified in [`../docs/SERIAL_PROTOCOL.md`](../docs/SERIAL_PROTOCOL.md).
 
 | File | Purpose |
 | --- | --- |
-| `me320_harvester/me320_harvester.ino` | Serial I/O, display, laptop-silence watchdog, actuator placeholders |
+| `me320_harvester/me320_harvester.ino` | Serial I/O, LEDs, servos, display, laptop-silence watchdog |
 | `me320_harvester/protocol.h/.cpp` | Protocol core: framing, parsing, sequence rules, LCD text. Plain C++, no Arduino headers |
 | `host_test/host_main.cpp` | Builds the same core on the laptop for automated tests (not uploaded to the Uno) |
 
-## Safety in V1
+## Safety
 
-- **Serial-only by default.** It works with nothing attached; display text is echoed as
-  `INFO,lcd:…` lines.
-- `ENABLE_ACTUATORS` is `0`. `HARVEST` is answered with `ERROR,<seq>,ACTUATORS_DISABLED`.
-  It cannot be enabled with a build flag, only by editing the sketch on purpose.
-- **`RESULT` never moves anything**, even if it says `ELIGIBLE`.
-- `grip()`, `snapOrSwing()`, `release()` and `actuatorsSafeIdle()` are **named
-  placeholders only**. No pins, drivers, positions or timings are defined, because the
-  motors and drivers have not been chosen.
-- **Never power motors or servos from Uno I/O or 5 V pins.** Use a separate supply
-  sized for the stall current (the course supply is 3–6 V at 1 A; 3 A may be available),
-  a driver, and a common ground. Design and test this before setting
-  `ENABLE_ACTUATORS 1`.
+- **Serial-only display by default.** It works with nothing attached; display text is
+  echoed as `INFO,lcd:…` lines.
+- `ENABLE_ACTUATORS` is `1` (servo support built in). The servos are **limp** at power-up
+  and after every `HELLO`; a servo moves only after `ENABLE` or `HOLD` has powered it,
+  and `STOP` halts every servo where it is.
+- **`RESULT` never moves anything**, even if it says `ELIGIBLE`. The old single
+  `HARVEST` command is still refused (`ACTUATORS_DISABLED`): the laptop sends the pick
+  as separate `SERVO` moves.
+- **Never power the servos from the Uno's 5 V or I/O pins.** They run from a separate
+  5-6 V supply whose ground is connected to the Uno's ground.
 
 ## Build and flash with arduino-cli (macOS)
 
@@ -46,8 +45,9 @@ arduino-cli monitor -p /dev/cu.usbmodemXXXX -c baudrate=115200
 ```
 
 Last verified compile (arduino-cli 1.6.0, arduino:avr 1.8.8): serial-only uses 18% of
-flash and 38% of RAM; with the LCD it uses 27% of flash and 50% of RAM. **It has not yet been
-uploaded to or run on a physical Uno.**
+flash and 38% of RAM; with the LCD it uses 27% of flash and 50% of RAM. On 2026-12-11 the three-motor build was running on the team's Uno: it answered
+`HELLO`, `HOLD` and `SERVO` over USB as expected. Whether the servos then moved was not
+observed by the software.
 
 **Arduino IDE alternative:** open `me320_harvester/me320_harvester.ino`, select
 *Tools → Board → Arduino Uno* and the `/dev/cu.usbmodem…` port, then click Upload.

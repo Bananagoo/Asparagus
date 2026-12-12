@@ -35,6 +35,12 @@ def isolated(tmp_path, monkeypatch):
     shown = []
     monkeypatch.setattr(QMessageBox, "information", lambda *a: shown.append(a[1:]))
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: shown.append(a[1:]))
+
+    def question(*a):  # e.g. "close while a run is going?": recorded, answered Yes
+        shown.append(a[1:])
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", question)
     return shown
 
 
@@ -219,8 +225,6 @@ def test_arduino_receives_result_and_never_harvest():
     try:
         w.connect_arduino(SIMULATED_PORT)
         assert wait(lambda: w.link.connected and "SIMULATED" in w.arduino_pill.text())
-        assert not w.arduino_panel.actuators_enabled.isChecked()  # OFF by default
-        assert not w.arduino_panel.harvest.isEnabled()
         w.detect()
         assert wait(lambda: w.link.lcd is not None and "ELIGIBLE" in w.link.lcd[1])
         assert w.last_analysis.decision.decision is Decision.ELIGIBLE
@@ -230,17 +234,19 @@ def test_arduino_receives_result_and_never_harvest():
         w.close()
 
 
-def test_harvest_test_button_is_refused_by_firmware():
-    from me320_sensing.serial_link import SIMULATED_PORT
+def test_the_arduino_dock_has_no_stale_actuator_test():
+    """The arm is driven from the Testing and Run tabs: the old HARVEST test group is gone,
+    the port, Ping, LCD test and Send status are still there."""
+    from PySide6.QtWidgets import QCheckBox, QGroupBox, QPushButton
 
-    w = connected_demo_window()
+    w = make_window()
     try:
-        w.connect_arduino(SIMULATED_PORT)
-        assert wait(lambda: w.link.connected)
-        w.arduino_panel.actuators_enabled.setChecked(True)
-        assert w.arduino_panel.harvest.isEnabled()
-        w.send_harvest_test()
-        assert wait(lambda: w.link.last_rx.endswith("ACTUATORS_DISABLED"))
+        panel = w.arduino_panel
+        assert not hasattr(panel, "actuators_enabled") and not hasattr(panel, "harvest")
+        assert not hasattr(w, "send_harvest_test")
+        assert panel.findChildren(QGroupBox) == [] and panel.findChildren(QCheckBox) == []
+        texts = {b.text() for b in panel.findChildren(QPushButton)}
+        assert {"Refresh", "Connect", "Disconnect", "Ping", "LCD test", "Send status"} == texts
     finally:
         w.close()
 
@@ -2182,3 +2188,288 @@ def test_stop_arm_before_the_swing_back_keeps_the_arm_where_it_is(monkeypatch, i
         assert any("stopped by the operator" in str(args) for args in isolated)
     finally:
         w.close()
+
+
+# ------------------------------------------------ clean-up before the robot (2026-12-12)
+
+
+def _routine_rows_visible(w):
+    """Routine rows whose Go button is wholly inside the editor's visible area."""
+    viewport = w.routine_area.viewport()
+    return sum(
+        1
+        for go in w.routine_go_buttons
+        if go.mapTo(viewport, go.rect().bottomLeft()).y() <= viewport.height()
+    )
+
+
+def test_the_result_panel_is_compact_and_the_run_tab_shows_the_routine():
+    w = make_window()
+    try:
+        assert w.size().toTuple() == (1280, 820)
+        w.tabs.setCurrentWidget(w.run_tab)
+        wait(lambda: False, 0.2)
+        panel = w.decision_label.parentWidget()
+        assert panel.height() <= 90  # idle: the word and one line of measures
+        assert _routine_rows_visible(w) >= 7
+        table = w.run_table
+        assert table.viewport().height() >= 2 * table.verticalHeader().defaultSectionSize()
+        assert not table.visibleRegion().isEmpty()
+    finally:
+        w.close()
+
+
+def test_a_verdict_is_large_and_an_idle_word_is_small():
+    w = mat_window()
+    try:
+        assert f"font-size: {ui.IDLE_PX}px" in w.decision_label.styleSheet()
+        detected(w)
+        assert w.decision_label.text() == "ELIGIBLE"
+        assert f"font-size: {ui.DECISION_PX}px" in w.decision_label.styleSheet()
+        assert ui.DECISION_PX >= 40 > ui.IDLE_PX
+    finally:
+        w.close()
+
+
+def test_the_run_table_uses_operator_words_and_coloured_outcomes(tmp_path):
+    import csv
+
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        show_scene(w, "yellow-90")
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 2 and not w.picking)
+        colour_col, outcome_col = ui.RUN_COLUMNS.index("Colour"), ui.RUN_COLUMNS.index("Outcome")
+        t = w.run_table
+        assert t.item(0, colour_col).text() == "black"
+        assert t.item(1, colour_col).text() == "not black (yellow)"
+        assert t.item(0, outcome_col).foreground().color().name() == ui.GREEN.lower()
+        assert t.item(1, outcome_col).text() == "rejected"
+        assert t.item(1, outcome_col).foreground().color().name() == ui.GREY.lower()
+        assert w.last_label.text() == "Last: 90.0 mm, not black (yellow): rejected"
+        assert "NON_BLACK" not in w.last_label.text()
+        # The run files keep the raw classes.
+        assert [r.colour for r in w.run.records] == ["BLACK", "NON_BLACK"]
+        w.stop_run()
+        (spears,) = (tmp_path / "logs" / "runs").glob("*/spears.csv")
+        rows = list(csv.DictReader(spears.open()))
+        assert [r["colour"] for r in rows] == ["BLACK", "NON_BLACK"]
+    finally:
+        w.close()
+
+
+def test_an_unsure_outcome_is_amber():
+    from me320_sensing.runs import SpearRecord
+
+    w = make_window()
+    try:
+        rec = SpearRecord(
+            1, 1.0, "", 82.0, 0.5, "UNKNOWN", 0.0, True, False, "unsure, not picked", None
+        )
+        w._add_run_row(rec, "unsure")
+        item = w.run_table.item(0, ui.RUN_COLUMNS.index("Outcome"))
+        assert item.foreground().color().name() == ui.AMBER.lower()
+        assert w.run_table.item(0, ui.RUN_COLUMNS.index("Colour")).text() == "unsure"
+    finally:
+        w.close()
+
+
+def test_save_and_reanalyse_controls_are_not_tripled():
+    from PySide6.QtWidgets import QPushButton
+
+    w = make_window()
+    try:
+        everywhere = [b.text() for b in w.findChildren(QPushButton)]
+        assert everywhere.count("Save snapshot") == 1  # the Testing tab's Tools
+        assert everywhere.count("Save last burst") == 1
+        assert everywhere.count("Re-analyse last burst") == 2  # Testing tab and Parameters
+        assert not any(
+            "snapshot" in b.text().lower() for b in w.camera_panel.findChildren(QPushButton)
+        )
+        menu = [a.text() for a in w.menuBar().actions()[0].menu().actions()]
+        assert "Save snapshot" in menu and "Save last burst" in menu
+    finally:
+        w.close()
+
+
+def test_the_parameters_panel_shows_only_what_the_mat_pipeline_uses():
+    from PySide6.QtWidgets import QGroupBox
+
+    w = make_window()
+    try:
+        titles = [b.title() for b in w.params_panel.findChildren(QGroupBox)]
+        assert titles == [
+            "Detection",
+            "Colour",
+            "Decision",
+            "Mat",
+            "Arm (advanced: use the Run tab's Pick routine editor)",
+        ]
+        assert not any("board" in t.lower() or "harvest" in t.lower() for t in titles)
+        mat_editors = w.params_panel.forms["Mat"]._editors
+        assert not set(ui.ROI_FIELDS) & set(mat_editors)  # the rectangle: Setup tab only
+        assert "roi_margin_mm" in mat_editors  # how much room Find mat leaves around the mat
+        assert {"spear_diameter_mm", "line_offset_mm", "mat_magnification"} <= set(mat_editors)
+        decision = w.params_panel.forms["Decision"]._editors
+        assert "threshold_mm" not in decision and "max_uncertainty_mm" not in decision
+        assert "pass_line_mm" in decision
+        # Hidden, not deleted.
+        assert w.settings.decision.threshold_mm == 80.0
+    finally:
+        w.close()
+
+
+def test_the_hidden_old_board_settings_are_really_unused_by_the_mat_pipeline():
+    """If the mat pipeline starts reading one of these, it must be shown again."""
+    import inspect
+
+    from me320_sensing import color, decision, mat_detection, ui_debug
+
+    readers = "\n".join(
+        (
+            inspect.getsource(mat_detection),
+            inspect.getsource(ui),
+            inspect.getsource(color.spear_color_stats),
+            inspect.getsource(color.classify_burst),
+            inspect.getsource(decision.decide_on_mat),
+        )
+    )
+    for names in ui_debug.OLD_BOARD_ONLY.values():
+        for name in names:
+            assert f".{name}" not in readers, name
+
+
+def test_the_mat_form_edits_the_live_settings_and_the_setup_tab_follows(tmp_path):
+    import json
+
+    w = make_window(demo=False)
+    try:
+        form = w.params_panel.forms["Mat"]
+        form._editors["line_offset_mm"].setValue(1.5)
+        assert w.settings.mat.line_offset_mm == 1.5
+        assert w.line_nudge_box.value() == 1.5  # the Setup tab shows it
+        form._editors["spear_diameter_mm"].setValue(9.5)
+        assert w.settings.mat.spear_diameter_mm == 9.5
+        w.magnification_box.setValue(1.25)  # and the other way round
+        assert form._editors["mat_magnification"].value() == 1.25
+        form._editors["mat_magnification"].setValue(0.5)  # neither 0 nor a real value
+        assert w.settings.mat.mat_magnification == 0.0
+        assert form._editors["mat_magnification"].value() == 0.0
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)
+        assert json.loads(saved.read_text())["mat"]["spear_diameter_mm"] == 9.5
+        w.reset_settings()
+        form._editors["line_offset_mm"].setValue(-1.0)  # still the live settings
+        assert w.settings.mat.line_offset_mm == -1.0
+    finally:
+        w.close()
+
+
+def test_the_run_tab_lists_what_is_missing_and_says_ready_when_nothing_is():
+    w = make_window()
+    try:
+        text = w.ready_label.text()
+        assert text.startswith("⚠")
+        for missing in (
+            "No camera",
+            "No mat rectangle: the background is not ignored",
+            "Arduino not connected: LEDs and arm will not move",
+            "Arm not enabled: spears will be judged but not picked",
+        ):
+            assert missing in text
+        assert ui.AMBER in w.ready_label.styleSheet()
+    finally:
+        w.close()
+    w = harvest_window()
+    try:
+        assert w.ready_label.text() == "⚠ Arm not enabled: spears will be judged but not picked"
+        arm_on(w)
+        assert wait(lambda: w.ready_label.text().startswith("✓ Ready"))
+        assert ui.GREEN in w.ready_label.styleSheet()
+        w.tabs.setCurrentWidget(w.run_tab)
+        wait(lambda: False, 0.1)
+        assert w.ready_label.isVisible()
+    finally:
+        w.close()
+
+
+def test_a_run_can_start_with_things_missing_and_says_what():
+    w = make_window()
+    try:
+        w.start_run()
+        assert w.run.active
+        assert "No camera" in w.ready_label.text()
+        log = w.log_panel.toPlainText()
+        assert "Run started with something missing" in log
+        assert "Arduino not connected: LEDs and arm will not move" in log
+        w.stop_run()
+    finally:
+        w.close()
+
+
+def test_help_shows_the_shortcuts_and_the_workflow():
+    w = make_window()
+    try:
+        menus = [a.text() for a in w.menuBar().actions()]
+        assert menus[-1] == "&Help"
+        items = [a.text() for a in w.menuBar().actions()[-1].menu().actions()]
+        assert items == ["Shortcuts and workflow"]
+        w.help_action.trigger()
+        assert w.help_dialog is not None and w.help_dialog.isVisible()
+        text = ui.HELP_HTML
+        for words in ("Space", "Esc", "STOP ARM", "Ctrl+D", "Advanced panels", "Find mat"):
+            assert words in text
+        assert "80 mm" in text and "Arm enabled" in text and "Run tab" in text
+        assert text.count("<li>") == 6
+    finally:
+        w.close()
+
+
+def test_closing_during_a_run_asks_first_and_saves_the_run(monkeypatch, tmp_path):
+    import json
+
+    answers = []
+
+    def question(*args):
+        answers.append(args[1:])
+        return (
+            QMessageBox.StandardButton.No if len(answers) == 1 else QMessageBox.StandardButton.Yes
+        )
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    w = make_window()
+    try:
+        w.start_run()
+        assert w.close() is False  # No: the window stays and the run goes on
+        assert w.isVisible() and w.run.active
+        assert "timed run" in answers[0][1] and "STOP is NOT sent" in answers[0][1]
+        assert w.close() is True
+        assert not w.run.active
+        (path,) = _run_files(tmp_path)
+        assert json.loads(path.read_text())["finished"] is True
+    finally:
+        w.close()
+
+
+def test_closing_while_the_arm_moves_asks_and_sends_no_stop(isolated):
+    w = harvest_window()
+    try:
+        w.picking = True  # as during a pick
+        sent = []
+        w.link.stop = lambda: sent.append("STOP")
+        assert w.close() is True  # the fixture answers Yes
+        assert any("arm is moving" in shown[1] for shown in isolated if len(shown) > 1)
+        assert sent == []
+    finally:
+        w.picking = False
+        w.close()
+
+
+def test_closing_when_idle_does_not_ask(isolated):
+    w = make_window()
+    w.close()
+    assert isolated == []

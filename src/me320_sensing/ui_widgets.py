@@ -1,8 +1,8 @@
-"""Reusable Qt widgets: image view with ROI drag, swatch dialog, settings form."""
+"""Reusable Qt widgets: image view with rectangle drag, rectangle dialog, settings form."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import fields
 
 import numpy as np
@@ -119,26 +119,28 @@ class ImageView(QLabel):
             self.roi_selected.emit((x0, y0, x1 - x0, y1 - y0))
 
 
-class SwatchDialog(QDialog):
-    """Drag a box on the black PLA swatch; `validate` returns a list of problems."""
+class RectangleDialog(QDialog):
+    """Drag the rectangle the analysis is limited to, on a frozen frame. `validate`
+    returns the reasons the mat is not found inside a rectangle (none: accepted).
+    `roi` is (x, y, width, height) in image pixels, or None."""
 
     def __init__(
         self,
         image: np.ndarray,
         validate: Callable[[tuple[int, int, int, int]], list[str]],
         parent: QWidget | None = None,
-        title: str = "Select black PLA swatch",
-        help_html: str = (
-            "Drag a box <b>inside</b> the glued black PLA swatch, above the 100 mm line, "
-            "away from its edges, markers and any shiny spot."
-        ),
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle("Adjust the analysed rectangle")
         self.resize(1000, 640)
         self.roi: tuple[int, int, int, int] | None = None
         self._validate = validate
-        help_text = QLabel(help_html)
+        help_text = QLabel(
+            "Drag a rectangle around the <b>whole calibration mat</b>, with a little "
+            "room to spare. Only what is inside it is analysed, so keep other "
+            "markers, hands and the arm outside. OK is offered once the mat is found "
+            "inside the rectangle."
+        )
         help_text.setWordWrap(True)
         self.view = ImageView()
         self.view.set_image(image)
@@ -167,43 +169,24 @@ class SwatchDialog(QDialog):
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(ok)
 
 
-class RectangleDialog(SwatchDialog):
-    """Drag the rectangle the analysis is limited to, on a frozen frame. `validate`
-    returns the reasons the mat is not found inside a rectangle (none: accepted).
-    `roi` is (x, y, width, height) in image pixels, or None."""
-
-    def __init__(
-        self,
-        image: np.ndarray,
-        validate: Callable[[tuple[int, int, int, int]], list[str]],
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(
-            image,
-            validate,
-            parent,
-            title="Adjust the analysed rectangle",
-            help_html=(
-                "Drag a rectangle around the <b>whole calibration mat</b>, with a little "
-                "room to spare. Only what is inside it is analysed, so keep other "
-                "markers, hands and the arm outside. OK is offered once the mat is found "
-                "inside the rectangle."
-            ),
-        )
-
-
 class SettingsForm(QWidget):
-    """Edits the numeric/bool fields of a (mutable) settings dataclass in place."""
+    """Edits the numeric/bool fields of a (mutable) settings dataclass in place.
+    Fields named in `hidden` get no editor (the setting itself is kept)."""
 
     changed = Signal()
 
-    def __init__(self, settings: object, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, settings: object, parent: QWidget | None = None, hidden: Iterable[str] = ()
+    ) -> None:
         super().__init__(parent)
         self.settings = settings
         self._editors: dict[str, QWidget] = {}
         form = QFormLayout(self)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        skip = set(hidden)
         for f in fields(settings):
+            if f.name in skip:
+                continue
             value = getattr(settings, f.name)
             if isinstance(value, bool):
                 editor = QCheckBox()

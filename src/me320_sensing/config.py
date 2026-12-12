@@ -56,7 +56,8 @@ class CameraSettings:
     height: int = 720
     use_avfoundation: bool = True
     # Clockwise rotation applied to every frame: 0, 90, 180 or 270. The robot's camera
-    # is mounted on its side (world-up is image-right), which 270 turns upright.
+    # is mounted on its side; which value turns it upright depends on how it is mounted
+    # (270 on 2026-11-26, 90 as remounted on 2026-12-11).
     rotate_deg: int = 0
 
 

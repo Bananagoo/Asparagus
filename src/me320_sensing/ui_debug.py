@@ -1,6 +1,7 @@
-"""Debug/test panels: camera feed, the algorithm's intermediate results, parameters, log.
+"""Advanced panels: camera feed, the algorithm's intermediate results, parameters, the
+Arduino port and the log.
 
-These are dock widgets: hidden in the minimal run view, shown with View > Debug panels.
+These are dock widgets: hidden at start, shown with View > Advanced panels (Ctrl+D).
 """
 
 from __future__ import annotations
@@ -40,7 +41,6 @@ from me320_sensing.ui_widgets import ImageView, SettingsForm
 class CameraPanel(QWidget):
     connect_requested = Signal(int)
     disconnect_requested = Signal()
-    snapshot_requested = Signal()
     load_image_requested = Signal()
     scene_changed = Signal(str)
 
@@ -54,8 +54,6 @@ class CameraPanel(QWidget):
         connect.clicked.connect(lambda: self.connect_requested.emit(self.index.value()))
         disconnect = QPushButton("Disconnect")
         disconnect.clicked.connect(self.disconnect_requested)
-        snapshot = QPushButton("Save snapshot")
-        snapshot.clicked.connect(self.snapshot_requested)
         load = QPushButton("Load image…")
         load.setToolTip("Analyse a saved photo instead of the live camera")
         load.clicked.connect(self.load_image_requested)
@@ -66,7 +64,7 @@ class CameraPanel(QWidget):
         self.info.setWordWrap(True)
 
         row = QHBoxLayout()
-        for w in (self.index, connect, disconnect, snapshot, load):
+        for w in (self.index, connect, disconnect, load):
             row.addWidget(w)
         if demo_scenes:
             self.scene = QComboBox()
@@ -211,8 +209,51 @@ def _annotated_rectified(a: SpearAnalysis) -> np.ndarray | None:
     return img
 
 
+# Settings that only the old printed-board pipeline (detection.py, decision.decide,
+# color.classify_frame) reads: the calibration-mat pipeline the app uses never looks at
+# them, so they get no editor. They stay in AppSettings and settings.json.
+OLD_BOARD_ONLY = {
+    "detection": (
+        "search_x_min_mm",
+        "search_x_max_mm",
+        "min_width_mm",
+        "max_width_mm",
+        "min_visible_height_mm",
+        "width_warn_tolerance_mm",
+        "junction_band_mm",
+        "junction_min_delta_e",
+        "junction_min_width_dip",
+        "datum_uncertainty_mm",
+        "camera_distance_mm",
+        "depth_variation_mm",
+        "slot_search_half_width_mm",
+        "min_visible_tip_mm",
+        "slot_tolerance_mm",
+    ),
+    "color": (
+        "black_max_delta_l",
+        "black_max_chroma",
+        "nonblack_min_delta_l",
+        "require_backdrop_reference",
+        "max_lighting_gain",
+    ),
+    "decision": ("threshold_mm", "max_uncertainty_mm", "min_height_confidence"),
+}
+# The analysed rectangle is set on the Setup tab (Find mat / Adjust rectangle).
+MAT_HIDDEN = ("roi_x0", "roi_y0", "roi_x1", "roi_y1", "roi_image_width", "roi_image_height")
+# forms key -> (AppSettings attribute, group title, fields without an editor)
+PARAMETER_GROUPS = {
+    "Detection (experimental)": ("detection", "Detection", OLD_BOARD_ONLY["detection"]),
+    "Colour": ("color", "Colour", OLD_BOARD_ONLY["color"]),
+    "Decision": ("decision", "Decision", OLD_BOARD_ONLY["decision"]),
+    "Mat": ("mat", "Mat", MAT_HIDDEN),
+    "Harvest (arm)": ("harvest", "Arm (advanced: use the Run tab's Pick routine editor)", ()),
+}
+
+
 class ParametersPanel(QWidget):
-    """Live-edit detection/colour/decision settings and re-run the last burst."""
+    """Live-edit the detection, colour, decision, mat and arm settings and re-run the
+    last burst."""
 
     reanalyze_requested = Signal()
     save_requested = Signal()
@@ -221,10 +262,8 @@ class ParametersPanel(QWidget):
     def __init__(self, settings: AppSettings) -> None:
         super().__init__()
         self.forms = {
-            "Detection (experimental)": SettingsForm(settings.detection),
-            "Colour": SettingsForm(settings.color),
-            "Decision": SettingsForm(settings.decision),
-            "Harvest (arm)": SettingsForm(settings.harvest),
+            key: SettingsForm(getattr(settings, attr), hidden=hidden)
+            for key, (attr, _title, hidden) in PARAMETER_GROUPS.items()
         }
         for form in self.forms.values():
             for name, editor in form._editors.items():
@@ -235,10 +274,17 @@ class ParametersPanel(QWidget):
                     editor.setRange(0, 180)
         inner = QWidget()
         inner_layout = QVBoxLayout(inner)
-        for title, form in self.forms.items():
-            box = QGroupBox(title)
+        for key, form in self.forms.items():
+            box = QGroupBox(PARAMETER_GROUPS[key][1])
             QVBoxLayout(box).addWidget(form)
             inner_layout.addWidget(box)
+        note = QLabel(
+            "Settings that only the old printed boards used are not shown; they are kept "
+            "in the settings file."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #757575;")
+        inner_layout.addWidget(note)
         inner_layout.addStretch()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -261,10 +307,8 @@ class ParametersPanel(QWidget):
     def reload(self, settings: AppSettings) -> None:
         """Point every form at `settings`: a form left on an old object would keep
         editing values nothing reads any more."""
-        self.forms["Detection (experimental)"].reload(settings.detection)
-        self.forms["Colour"].reload(settings.color)
-        self.forms["Decision"].reload(settings.decision)
-        self.forms["Harvest (arm)"].reload(settings.harvest)
+        for key, (attr, _title, _hidden) in PARAMETER_GROUPS.items():
+            self.forms[key].reload(getattr(settings, attr))
 
 
 class LogPanel(QPlainTextEdit):
@@ -281,14 +325,14 @@ class LogPanel(QPlainTextEdit):
 
 
 class ArduinoPanel(QWidget):
-    """Serial port, LCD preview, test commands and the (disabled) actuator test."""
+    """Serial port, LCD preview and test commands. The arm is moved from the Testing
+    and Run tabs, not from here."""
 
     connect_requested = Signal(str)
     disconnect_requested = Signal()
     ping_requested = Signal()
     lcd_test_requested = Signal()
     status_requested = Signal(str)
-    harvest_requested = Signal()
 
     def __init__(self) -> None:
         from me320_sensing.serial_link import StatusState
@@ -328,22 +372,6 @@ class ArduinoPanel(QWidget):
         for lbl in (self.last_tx, self.last_rx):
             lbl.setFont(QFont("Menlo"))
 
-        actuators = QGroupBox("Actuators (V1: no hardware configured)")
-        self.actuators_enabled = QCheckBox("Enable actuator test commands")
-        self.actuators_enabled.setChecked(False)  # never persisted: OFF at every start
-        self.harvest = QPushButton("Send HARVEST test command")
-        self.harvest.setEnabled(False)
-        self.actuators_enabled.toggled.connect(self.harvest.setEnabled)
-        self.harvest.clicked.connect(self.harvest_requested)
-        note = QLabel(
-            "Independent of detection results: ELIGIBLE never sends HARVEST. "
-            "V1 firmware refuses HARVEST (ACTUATORS_DISABLED)."
-        )
-        note.setWordWrap(True)
-        box = QVBoxLayout(actuators)
-        for w in (self.actuators_enabled, self.harvest, note):
-            box.addWidget(w)
-
         row1 = QHBoxLayout()
         for w in (self.port, refresh, connect, disconnect):
             row1.addWidget(w)
@@ -359,7 +387,6 @@ class ArduinoPanel(QWidget):
         layout.addWidget(self.lcd_note)
         layout.addWidget(self.last_tx)
         layout.addWidget(self.last_rx)
-        layout.addWidget(actuators)
         layout.addStretch()
         self.refresh_ports()
 

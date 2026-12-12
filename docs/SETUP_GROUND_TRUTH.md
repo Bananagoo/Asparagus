@@ -63,7 +63,7 @@ this wiring.
 The swing and gripper angles below are the pick routine of **2026-12-12**, as reported
 by the team; **not yet re-verified by this software on the robot**. They replace the
 2026-11-26 angles (swing 0 / 98 / 180, gripper 10 / 172). Each angle is its own
-setting (Run tab → Pick routine, or Advanced → Parameters → Harvest (arm)); the setting
+setting (Run tab → Pick routine, or Advanced → Parameters → Arm); the setting
 name is given in brackets.
 
 ### Motor 1: swing, pin D11
@@ -151,6 +151,16 @@ and the arm stays where it is.
 - Pass rule: spears come in 2.5 mm steps; 80.0 mm is rejected and 82.5 mm is the shortest
   picked, so the app compares the measured height with 81.25 mm. Only black spears are
   picked; the top LED shows the height verdict, the bottom LED the colour verdict.
+
+## Software state 2026-12-12
+
+How to run the software: [`../README.md`](../README.md). Steps for the first session on
+the robot: [`LAB_CHECKLIST.md`](LAB_CHECKLIST.md).
+
+Not yet run on the robot: the 2026-12-12 pick and bunch routines, the calibration mat
+(printed, mounted, measured through the camera) and the direction captions over the
+Testing tab's nudge buttons. So far they have run only against simulated camera frames
+and a simulated Arduino.
 
 ## Not yet recorded
 

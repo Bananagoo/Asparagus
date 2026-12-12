@@ -18,11 +18,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
@@ -111,6 +113,34 @@ RUN_COLUMNS = ["#", "Run time", "Height", "Colour", "Outcome", "Pick"]
 PILL = "padding: 4px 10px; border-radius: 10px; color: white; background: {};"
 GREEN, RED, AMBER, GREY, BLUE = "#2e7d32", "#c62828", "#ef8f00", "#757575", "#1565c0"
 MUTED = "#8a8a8a"  # secondary text, readable on light and dark themes
+# The result word: large for a verdict (readable from a distance), smaller when idle.
+DECISION_PX, IDLE_PX = 46, 26
+MEASURE_PX = 18  # the height and colour lines under it
+# Run table Outcome cell colours; outcomes not listed keep the normal text colour.
+OUTCOME_COLORS = {
+    "harvested": GREEN,
+    "rejected": GREY,
+    "pick failed": AMBER,
+    "unsure, not picked": AMBER,
+}
+HELP_HTML = """
+<h3>Keys</h3>
+<table cellspacing="4">
+<tr><td><b>Space</b></td><td>Detect. It picks only on the Run tab with <b>Arm enabled</b>
+ticked; on the other tabs it only measures and lights the LEDs.</td></tr>
+<tr><td><b>Esc</b></td><td>STOP ARM: halts all three motors where they are.</td></tr>
+<tr><td><b>Ctrl+D</b></td><td>Show or hide the Advanced panels.</td></tr>
+</table>
+<h3>Workflow</h3>
+<ol>
+<li><b>Setup</b>: connect the camera and the Arduino.</li>
+<li><b>Find mat</b>: all 6 markers found; adjust the rectangle if needed.</li>
+<li>Check with an <b>80 mm</b> black spear: it must read REJECT with a red height LED.</li>
+<li><b>Testing</b>: LED test, then power and nudge each motor by hand.</li>
+<li>Tick <b>Arm enabled</b> with hands clear.</li>
+<li><b>Run</b>: Start run, then Space for each spear.</li>
+</ol>
+"""
 # Arm test buttons: (servo, row title, ((HarvestSettings field holding the angle, text), ...))
 JOG_MOVES = (
     (
@@ -206,6 +236,18 @@ def _paint(button: QPushButton, color: str, font_px: int) -> None:
         f"background: {color}; border-radius: 8px; padding: 6px 14px; }}"
         "QPushButton:disabled { background: #9e9e9e; color: #e0e0e0; }"
     )
+
+
+class _Line(QLabel):
+    """A label that takes no room while it has no text."""
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt API
+        super().setText(text)
+        self.setVisible(bool(text))
 
 
 # ------------------------------------------------------------ background work
@@ -320,10 +362,10 @@ class MainWindow(QMainWindow):
         top.addStretch()
         self.harvest_enabled = QCheckBox("Arm enabled")
         self.harvest_enabled.setToolTip(
-            "Powers the servos: a limp motor jumps to the start pose now (swing at its "
-            "wait angle, gripper closed, buncher at rest); a motor already powered stays "
-            "where it is. DETECT & PICK then swings out of view, measures, and picks "
-            "valid spears. Always off when the app starts."
+            "Powers the three motors: a limp motor jumps to the start pose now (swing at "
+            "its wait angle, gripper closed, buncher at rest); a motor already powered "
+            "stays where it is. DETECT & PICK then swings the arm out of view, measures, "
+            "and picks valid spears. Always off when the app starts."
         )
         self.harvest_enabled.setStyleSheet("font-size: 16px; font-weight: 600;")
         self.harvest_enabled.setChecked(False)  # never remembered: OFF at every start
@@ -365,29 +407,32 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.live_info)
 
         # ---- right, top: the last result
-        self.decision_label = QLabel("–")
+        self.decision_label = QLabel()
         self.decision_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {MUTED};")
-        self.height_label = QLabel("Height: –")
-        self.color_label = QLabel("Colour: –")
+        self._show_decision("–", MUTED, verdict=False)
+        self.height_label = QLabel()
+        self.color_label = QLabel()
         for lbl in (self.height_label, self.color_label):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("font-size: 22px;")
-        self.reason_label = QLabel("")
-        self.warning_label = QLabel("")
-        self.last_label = QLabel("")
+        self._clear_measures()
+        # Empty lines take no room, so the panel stays small until there is something to say.
+        self.reason_label = _Line()
+        self.warning_label = _Line()
+        self.last_label = _Line()
         for lbl in (self.reason_label, self.warning_label, self.last_label):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setWordWrap(True)
-        self.reason_label.setStyleSheet("font-size: 15px;")
+        self.reason_label.setStyleSheet("font-size: 14px;")
         self.warning_label.setStyleSheet(f"color: {AMBER};")
-        self.last_label.setStyleSheet(f"font-size: 15px; color: {MUTED};")
+        self.last_label.setStyleSheet(f"font-size: 14px; color: {MUTED};")
         result = QFrame()
         result.setObjectName("result")
         result.setStyleSheet(
             "#result { border: 1px solid rgba(136, 136, 136, 0.4); border-radius: 10px; }"
         )
         result_layout = QVBoxLayout(result)
+        result_layout.setContentsMargins(8, 2, 8, 4)
+        result_layout.setSpacing(0)
         measures = QHBoxLayout()
         measures.addWidget(self.height_label)
         measures.addWidget(self.color_label)
@@ -398,7 +443,7 @@ class MainWindow(QMainWindow):
 
         # ---- right, bottom: tabs
         self.tabs = QTabWidget()
-        self.tabs.setStyleSheet("QTabBar::tab { font-size: 16px; padding: 8px 22px; }")
+        self.tabs.setStyleSheet("QTabBar::tab { font-size: 16px; padding: 6px 22px; }")
         self.setup_tab = self._build_setup_tab()
         self.testing_tab = self._build_testing_tab()
         self.run_tab = self._build_run_tab()
@@ -442,6 +487,18 @@ class MainWindow(QMainWindow):
         self._space_filter = _SpaceDetects(self)
         for box in central.findChildren(QAbstractSpinBox):
             box.installEventFilter(self._space_filter)
+
+    def _show_decision(self, text: str, color: str, verdict: bool = True) -> None:
+        """The big word of the result panel: large for a verdict, smaller when idle."""
+        size = DECISION_PX if verdict else IDLE_PX
+        self.decision_label.setText(text)
+        self.decision_label.setStyleSheet(f"font-size: {size}px; font-weight: 700; color: {color};")
+
+    def _clear_measures(self) -> None:
+        self.height_label.setText("Height: –")
+        self.color_label.setText("Colour: –")
+        for label in (self.height_label, self.color_label):
+            label.setStyleSheet(f"font-size: {MEASURE_PX}px;")
 
     def _build_setup_tab(self) -> QWidget:
         """Connections and the calibration mat: what is done in the minute before a run."""
@@ -728,7 +785,7 @@ class MainWindow(QMainWindow):
         self.stop_run_button.setEnabled(False)
         self.stop_run_button.clicked.connect(self.stop_run)
         for button in (self.start_run_button, self.stop_run_button):
-            button.setMinimumSize(130, 48)
+            button.setMinimumSize(130, 44)
         self.run_timer_label = QLabel("00:00.0")
         self.run_timer_label.setStyleSheet("font-family: Menlo; font-size: 40px; font-weight: 700;")
         run_row = QHBoxLayout()
@@ -738,7 +795,7 @@ class MainWindow(QMainWindow):
         run_row.addWidget(self.run_timer_label)
 
         self.detect_button = QPushButton("DETECT  (Space)")
-        self.detect_button.setMinimumHeight(72)
+        self.detect_button.setMinimumHeight(60)
         self.detect_button.setToolTip(
             "With Arm enabled: swings the arm out of the camera's view, measures, lights "
             "the LEDs, then picks a valid spear or swings back to wait. Without it: "
@@ -748,13 +805,20 @@ class MainWindow(QMainWindow):
         # A lambda: clicked(bool) would otherwise arrive as allow_pick=False.
         self.detect_button.clicked.connect(lambda: self.detect(allow_pick=True))
         self.bunch_button = QPushButton("BUNCH")
-        self.bunch_button.setMinimumSize(150, 72)
+        self.bunch_button.setMinimumSize(150, 60)
         self.bunch_button.setToolTip(self._bunch_tooltip())
         _paint(self.bunch_button, "#6a1b9a", 24)
         self.bunch_button.clicked.connect(self.bunch)
         action_row = QHBoxLayout()
         action_row.addWidget(self.detect_button, 1)
         action_row.addWidget(self.bunch_button)
+        # What is missing for a full run, or Ready. A run may start anyway.
+        self.ready_label = QLabel()
+        self.ready_label.setWordWrap(True)
+        self.ready_label.setToolTip(
+            "Ready needs: a camera, the mat found inside its rectangle, the Arduino "
+            "connected and Arm enabled ticked. A run can be started without them."
+        )
         self.run_summary_label = QLabel("No run yet. Start run to time and save each spear.")
         self.run_summary_label.setWordWrap(True)
         self.run_summary_label.setStyleSheet(f"color: {MUTED};")
@@ -763,9 +827,20 @@ class MainWindow(QMainWindow):
         self.run_table.verticalHeader().hide()
         self.run_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.run_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.run_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.run_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        for name in ("#", "Run time", "Pick"):  # short: the colour words get the room
+            header.setSectionResizeMode(
+                RUN_COLUMNS.index(name), QHeaderView.ResizeMode.ResizeToContents
+            )
         self.run_table.setStyleSheet("font-size: 15px;")
-        self.run_table.setMinimumHeight(70)  # header and a row or two, always
+        # The header and two rows, always.
+        table_min = (
+            self.run_table.horizontalHeader().sizeHint().height()
+            + 2 * self.run_table.verticalHeader().defaultSectionSize()
+            + 2 * self.run_table.frameWidth()
+        )
+        self.run_table.setMinimumHeight(table_min)
 
         # The pick routine: folds away so the run controls and table keep their room.
         self.routine_toggle = QPushButton()
@@ -789,10 +864,12 @@ class MainWindow(QMainWindow):
         self.run_split.addWidget(self.run_table)
         self.run_split.addWidget(routine)
         self.run_split.setChildrenCollapsible(False)
-        self.run_split.setSizes([70, 400])
+        self.run_split.setSizes([table_min, 400])
 
         tab = QWidget()
         layout = QVBoxLayout(tab)
+        layout.setSpacing(6)
+        layout.addWidget(self.ready_label)
         layout.addLayout(run_row)
         layout.addLayout(action_row)
         layout.addWidget(self.run_summary_label)
@@ -917,7 +994,6 @@ class MainWindow(QMainWindow):
         self.camera_panel.index.setValue(self.settings.camera.index)
         self.camera_panel.connect_requested.connect(self.connect_camera)
         self.camera_panel.disconnect_requested.connect(self.disconnect_camera)
-        self.camera_panel.snapshot_requested.connect(self.save_snapshot)
         self.camera_panel.load_image_requested.connect(self.load_image_dialog)
         self.camera_panel.scene_changed.connect(self._set_demo_scene)
         self.algorithm_panel = AlgorithmPanel()
@@ -926,6 +1002,7 @@ class MainWindow(QMainWindow):
         self.params_panel.save_requested.connect(self.save_settings)
         self.params_panel.reset_requested.connect(self.reset_settings)
         self.params_panel.forms["Harvest (arm)"].changed.connect(self._harvest_form_edited)
+        self.params_panel.forms["Mat"].changed.connect(self._mat_form_edited)
         self.log_panel = LogPanel()
         self.arduino_panel = ArduinoPanel()
         self.arduino_panel.connect_requested.connect(self.connect_arduino)
@@ -941,7 +1018,6 @@ class MainWindow(QMainWindow):
                 lambda: self.link.send_status(StatusState(st)), self._on_reply, "Status"
             )
         )
-        self.arduino_panel.harvest_requested.connect(self.send_harvest_test)
 
         area = Qt.DockWidgetArea
         self.docks = []
@@ -966,7 +1042,7 @@ class MainWindow(QMainWindow):
         for text, slot in (
             ("Load image for analysis…", self.load_image_dialog),
             ("Save snapshot", self.save_snapshot),
-            ("Save last burst frames", self.save_burst),
+            ("Save last burst", self.save_burst),
         ):
             action = QAction(text, self)
             action.triggered.connect(slot)
@@ -979,6 +1055,30 @@ class MainWindow(QMainWindow):
         view.addSeparator()
         for dock in self.docks:
             view.addAction(dock.toggleViewAction())
+        help_menu = self.menuBar().addMenu("&Help")
+        self.help_action = QAction("Shortcuts and workflow", self)
+        self.help_action.triggered.connect(self.show_help)
+        help_menu.addAction(self.help_action)
+        self.help_dialog: QDialog | None = None
+
+    def show_help(self) -> None:
+        """Help → Shortcuts and workflow: a small read-only window (not modal)."""
+        if self.help_dialog is None:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Shortcuts and workflow")
+            text = QLabel(HELP_HTML)
+            text.setWordWrap(True)
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+            buttons.rejected.connect(dialog.close)
+            layout = QVBoxLayout(dialog)
+            layout.addWidget(text)
+            layout.addWidget(buttons)
+            dialog.resize(520, 420)
+            self.help_dialog = dialog
+        self.help_dialog.show()
+        self.help_dialog.raise_()
 
     def _debug_visible(self) -> bool:
         return any(d.isVisible() for d in self.docks)
@@ -1237,6 +1337,7 @@ class MainWindow(QMainWindow):
 
     def _line_nudge_edited(self, value: float) -> None:
         self.settings.mat.line_offset_mm = float(value)
+        self.params_panel.forms["Mat"].reload(self.settings.mat)
         self._save_timer.start()
 
     def _magnification_edited(self, value: float) -> None:
@@ -1247,6 +1348,18 @@ class MainWindow(QMainWindow):
             value = ms.min_magnification if ms.mat_magnification == 0 else 0.0
         ms.mat_magnification = float(value)
         self._refresh_mat_boxes()
+        self.params_panel.forms["Mat"].reload(ms)
+        self._save_timer.start()
+
+    def _mat_form_edited(self) -> None:
+        """Advanced → Parameters → Mat changed a value: the Setup tab shows it too, and
+        it is saved like a Setup tab edit. The magnification is 0 or a real value."""
+        ms = self.settings.mat
+        if 0 < ms.mat_magnification < ms.min_magnification:
+            ms.mat_magnification = 0.0
+            self.params_panel.forms["Mat"].reload(ms)
+        self._refresh_mat_boxes()
+        self._mat_fit_at = 0.0  # the live view looks for the mat again at once
         self._save_timer.start()
 
     # ---------------------------------------------------------------- detection
@@ -1318,7 +1431,7 @@ class MainWindow(QMainWindow):
             stop.clear()  # a STOP pressed before this cycle must not end it
             self.picking = True  # from the first swing until the arm is back at wait
             self.log("Swinging the arm out of the camera's view to measure.")
-        self.decision_label.setText("…")
+        self._show_decision("…", MUTED, verdict=False)
         self._run(work, self._show_detection, "Detect", on_fail=self._end_arm_cycle)
 
     def reanalyze(self) -> None:
@@ -1351,8 +1464,7 @@ class MainWindow(QMainWindow):
         d = a.decision
         v = verdict(a, self.settings.decision.pass_line_mm)
         color = DECISION_COLORS[d.decision]
-        self.decision_label.setText(str(d.decision))
-        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {color};")
+        self._show_decision(str(d.decision), color)
         if a.height is not None:
             limit = HARVEST_THRESHOLD_MM
             mark = (
@@ -1369,7 +1481,7 @@ class MainWindow(QMainWindow):
             self.color_label.setText("Colour: –")
         for label, ok in ((self.height_label, v.height_ok), (self.color_label, v.color_ok)):
             shade = "#757575" if not v.spear_found else (GREEN if ok else RED)
-            label.setStyleSheet(f"font-size: 22px; color: {shade};")
+            label.setStyleSheet(f"font-size: {MEASURE_PX}px; color: {shade};")
         reason = d.reasons[0] if d.reasons else ""
         not_picked = v.spear_found and d.decision is not Decision.ELIGIBLE
         self.reason_label.setText(f"Not picked: {reason}" if not_picked else reason)
@@ -1400,12 +1512,8 @@ class MainWindow(QMainWindow):
 
     def _show_not_steady(self, result: _NotSteady) -> None:
         """Nothing was judged: no LEDs, no pick, nothing recorded."""
-        self.decision_label.setText("NOT STEADY")
-        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {AMBER};")
-        self.height_label.setText("Height: –")
-        self.color_label.setText("Colour: –")
-        for label in (self.height_label, self.color_label):
-            label.setStyleSheet("font-size: 22px;")
+        self._show_decision("NOT STEADY", AMBER)
+        self._clear_measures()
         self.reason_label.setText("")
         self.warning_label.setText(
             f"⚠ The image was still moving after {result.waited_s:.1f} s, so nothing was "
@@ -1453,7 +1561,7 @@ class MainWindow(QMainWindow):
                 self._record(run, a, v, "pick failed")
 
         if pick:
-            self.log("Black and taller than 80 mm: harvesting.")
+            self.log("Black and taller than 80 mm: picking.")
         elif eligible:
             self.log("Valid spear, arm not moved (Testing detect, or the arm is not enabled).")
         elif not cycle and v.spear_found:
@@ -1489,8 +1597,7 @@ class MainWindow(QMainWindow):
         and the arm is left where it is."""
         self._arm_cycle = False
         self.picking = False
-        self.decision_label.setText("NOT JUDGED")
-        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {AMBER};")
+        self._show_decision("NOT JUDGED", AMBER)
         self.warning_label.setText(
             "⚠ The arm did not swing out of the view, so nothing was measured or picked."
         )
@@ -1514,6 +1621,9 @@ class MainWindow(QMainWindow):
         self.stop_run_button.setEnabled(True)
         self._update_run_summary()
         self.log(f"Run started: saving to {folder}")
+        missing = self._missing_for_run()
+        if missing:
+            self.log("Run started with something missing: " + "; ".join(missing) + ".", "WARN")
 
     def stop_run(self) -> None:
         run = self.run
@@ -1543,7 +1653,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Note the outcome on screen and, when a run is going, save it to the run."""
         h = a.height
-        text = f"{h.height_mm:.1f} mm, {a.color.color}" if h is not None else "no spear"
+        colour = _colour_word(a.color) if h is not None else "–"
+        text = f"{h.height_mm:.1f} mm, {colour}" if h is not None else "no spear"
         took = f" in {pick_s:.1f} s" if pick_s is not None else ""
         self.last_label.setText(f"Last: {text}: {outcome}{took}")
         if run is None:
@@ -1558,35 +1669,38 @@ class MainWindow(QMainWindow):
             outcome=outcome,
             pick_s=pick_s,
         )
-        self._add_run_row(rec)
+        self._add_run_row(rec, colour)
         self._update_run_summary()
 
-    def _add_run_row(self, rec: SpearRecord) -> None:
+    def _add_run_row(self, rec: SpearRecord, colour: str) -> None:
+        """One row of the run table. `colour` is the operator's word for the colour
+        (the run files keep the raw class, e.g. NON_BLACK)."""
         row = self.run_table.rowCount()
         self.run_table.insertRow(row)
         cells = (
             str(rec.number),
             format_elapsed(rec.t_s),
             "–" if rec.height_mm is None else f"{rec.height_mm:.1f} mm",
-            rec.colour,
+            colour,
             rec.outcome,
             "–" if rec.pick_s is None else f"{rec.pick_s:.1f} s",
         )
         for col, text in enumerate(cells):
             item = QTableWidgetItem(text)
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if col == RUN_COLUMNS.index("Outcome") and rec.outcome in OUTCOME_COLORS:
+                item.setForeground(QColor(OUTCOME_COLORS[rec.outcome]))
+                bold = QFont(item.font())
+                bold.setBold(True)
+                item.setFont(bold)
             self.run_table.setItem(row, col, item)
         self.run_table.scrollToBottom()
 
     def _ready_for_next(self) -> None:
         """A spear was collected: clear its result so the screen is ready for the next."""
         self.last_analysis = self.last_mat = None  # also removes its outline from the live view
-        self.decision_label.setText("READY")
-        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {MUTED};")
-        self.height_label.setText("Height: –")
-        self.color_label.setText("Colour: –")
-        for label in (self.height_label, self.color_label):
-            label.setStyleSheet("font-size: 22px;")
+        self._show_decision("READY", MUTED, verdict=False)
+        self._clear_measures()
         self.reason_label.setText("")
         self.warning_label.setText("")
 
@@ -1601,7 +1715,7 @@ class MainWindow(QMainWindow):
         if not self.link.connected:
             if on:
                 QMessageBox.information(
-                    self, "Harvesting", "Connect the Arduino first (Setup tab)."
+                    self, "Arm enabled", "Connect the Arduino first (Setup tab)."
                 )
                 revert()
             return
@@ -1609,7 +1723,7 @@ class MainWindow(QMainWindow):
         start = {"SWING": hs.swing_wait_deg, "GRIP": hs.grip_start_deg, "BUNCH": hs.bunch_rest_deg}
         if on:
             self.log(
-                "Enabling harvesting: a limp motor jumps to the start pose (swing "
+                "Arm enabled: a limp motor jumps to the start pose (swing "
                 f"{start['SWING']}, gripper {start['GRIP']}, buncher {start['BUNCH']}); a "
                 "powered one stays where it is.",
                 "WARN",
@@ -1623,13 +1737,11 @@ class MainWindow(QMainWindow):
 
         def done(_reply) -> None:
             self.log(
-                "Harvesting enabled: arm in the start pose."
-                if on
-                else "Harvesting disabled: servos limp."
+                "Arm enabled: motors in the start pose." if on else "Arm disabled: motors limp."
             )
 
         work = power_up if on else (lambda: link.enable_actuators(False))
-        self._serial(work, done, "Enable harvesting", on_fail=revert)
+        self._serial(work, done, "Arm enabled", on_fail=revert)
 
     def jog(self, servo: str, field: str) -> None:
         """Move one servo to one of its preset positions (Testing tab)."""
@@ -1668,7 +1780,7 @@ class MainWindow(QMainWindow):
         )
 
     def all_motors_off(self) -> None:
-        """Let every motor go limp, and switch harvesting off (Testing tab)."""
+        """Let every motor go limp, and untick Arm enabled (Testing tab)."""
         why = self._arm_refusal()
         if why is not None:
             self._refuse("All motors off", why)
@@ -1679,7 +1791,7 @@ class MainWindow(QMainWindow):
         self._update_detect_label()
         self._serial(
             lambda: self.link.enable_actuators(False),
-            lambda _reply: self.log("All motors off: servos limp."),
+            lambda _reply: self.log("All motors off: limp."),
             "Motors off",
         )
 
@@ -1795,9 +1907,10 @@ class MainWindow(QMainWindow):
         on = self.harvest_enabled.isChecked()
         # "&&": a single "&" would be taken as a keyboard mnemonic and not shown.
         self.detect_button.setText("DETECT && PICK  (Space)" if on else "DETECT  (Space)")
+        self._update_checklist()
 
     def stop_arm(self) -> None:
-        """Halt the servos where they are. Works while a pick is in progress."""
+        """Halt the three motors where they are. Works while a pick is in progress."""
         self._arm_stop.set()  # also ends a pick or a bunch in a pause between its moves
         if not self.link.connected:
             return
@@ -1867,7 +1980,8 @@ class MainWindow(QMainWindow):
         kept (the link holds the serial object); every editor is pointed at the new
         settings, or its edits would go to an object nothing reads any more."""
         old = self.settings
-        # The mat settings (rectangle, line nudge) are not shown in that panel: kept.
+        # The mat settings are kept: they hold the rectangle and the line nudge set on
+        # the Setup tab, which a parameter reset must not lose.
         self.settings = AppSettings(camera=old.camera, serial=old.serial, mat=old.mat)
         self.params_panel.reload(self.settings)
         self._refresh_routine()
@@ -2000,11 +2114,6 @@ class MainWindow(QMainWindow):
     def _on_reply(self, reply: Reply) -> None:
         level = "INFO" if reply.kind is ReplyKind.ACK else "WARN"
         self.log(f"Arduino reply: {self.link.last_rx}", level)
-
-    def send_harvest_test(self) -> None:
-        enabled = self.arduino_panel.actuators_enabled.isChecked()
-        self.log("Sending HARVEST test command (explicit operator action).", "WARN")
-        self._serial(lambda: self.link.send_harvest(enabled), self._on_reply, "HARVEST test")
 
     def _heartbeat(self) -> None:
         if not self.link.connected or self._heartbeat_inflight:
@@ -2144,6 +2253,33 @@ class MainWindow(QMainWindow):
             else "Rectangle: none. A detection searches the whole picture."
         )
         self.tabs.setTabText(0, "1  Setup ✓" if fit is not None and fit.valid else "1  Setup")
+        self._update_checklist()
+
+    def _missing_for_run(self) -> list[str]:
+        """What a full run still needs, in the operator's words (empty: ready)."""
+        missing = []
+        camera = self._camera_running()
+        if not camera:
+            missing.append("No camera: nothing can be judged")
+        if not self._has_roi():
+            missing.append("No mat rectangle: the background is not ignored")
+        elif camera and not (self.mat_fit is not None and self.mat_fit.valid):
+            missing.append("Mat not found in the live picture")
+        if not self.link.connected:
+            missing.append("Arduino not connected: LEDs and arm will not move")
+        if not self.harvest_enabled.isChecked():
+            missing.append("Arm not enabled: spears will be judged but not picked")
+        return missing
+
+    def _update_checklist(self) -> None:
+        """The Run tab's line: green Ready, or amber with what is missing."""
+        missing = self._missing_for_run()
+        if missing:
+            text, color = "⚠ " + " · ".join(missing), AMBER
+        else:
+            text, color = "✓ Ready: camera, mat, Arduino and arm all OK", GREEN
+        self.ready_label.setText(text)
+        self.ready_label.setStyleSheet(f"font-size: 14px; font-weight: 600; color: {color};")
 
     def _live_overlay(self, image: np.ndarray, roi: md.Roi | None) -> np.ndarray:
         """The live picture with the mat drawn on it: everything outside the rectangle
@@ -2182,6 +2318,23 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- shutdown
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        running = self.run is not None and self.run.active
+        moving = self.picking or self._arm_cycle
+        if running or moving:
+            what = " and ".join(
+                w
+                for w, on in (("a timed run is going", running), ("the arm is moving", moving))
+                if on
+            )
+            answer = QMessageBox.question(
+                self,
+                "Close the app?",
+                f"{what[0].upper()}{what[1:]}. Close anyway?\n\nThe run is saved. STOP is "
+                "NOT sent to the arm: press STOP ARM (Esc) first if it must halt.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         if self._save_timer.isActive():  # a routine edit not saved yet
             self._autosave()
         self.timer.stop()
@@ -2217,15 +2370,23 @@ def _outcome(v, decision: Decision) -> str:
     return "unsure, not picked" if decision is Decision.UNKNOWN else "rejected"
 
 
+def _colour_word(colour: ColorEstimate) -> str:
+    """The colour in the operator's words: black, not black (yellow), unsure."""
+    if colour.color is ColorClass.BLACK:
+        return "black"
+    if colour.color is ColorClass.NON_BLACK:
+        return "not black" + (f" ({colour.name})" if colour.name else "")
+    return "unsure"
+
+
 def _colour_text(colour: ColorEstimate) -> str:
     """Two lines for the result panel: what the colour is, and what that means."""
     if colour.color is ColorClass.BLACK:
-        return "Colour: black\n✓ black"
+        return f"Colour: {_colour_word(colour)}\n✓ black"
     if colour.color is ColorClass.NON_BLACK:
-        name = f" ({colour.name})" if colour.name else ""
-        return f"Colour: not black{name}\n✗ only black is picked"
+        return f"Colour: {_colour_word(colour)}\n✗ only black is picked"
     nearest = f" (nearest: {colour.name})" if colour.name else ""
-    return f"Colour: unsure{nearest}\n✗ could not tell if it is black"
+    return f"Colour: {_colour_word(colour)}{nearest}\n✗ could not tell if it is black"
 
 
 def load_settings() -> AppSettings:
