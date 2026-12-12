@@ -32,8 +32,9 @@ produce **byte-identical** output for a corpus of edge cases plus 3000 fuzzed li
 | `RESULT,<seq>,<height>,<color>,<decision>,<conf>` | Show a detection result. | `ACK,<seq>,OK` |
 | `HARVEST,<seq>` | Explicit actuator request (test only). | V1: `ERROR,<seq>,ACTUATORS_DISABLED` |
 | `LEDS,<seq>,<top>,<bottom>` | Set the status LEDs. Each is `OFF`, `R`, `G` or `B`. Top = height, bottom = colour. | `INFO,leds:<top>,<bottom>` then `ACK,<seq>,OK` |
-| `ENABLE,<seq>,<0\|1>` | `1`: power all servos at rest (swing 0, gripper 10, buncher 0). `0`: let them go limp. `HELLO` also disables. | `INFO,actuators:ON\|OFF` then `ACK,<seq>,OK` |
-| `SERVO,<seq>,<SWING\|GRIP\|BUNCH>,<angle>,<ms_per_deg>` | Move one servo. `angle` 0-180 (gripper 10-180). `ms_per_deg` 0-99; 0 jumps. Refused with `ACTUATORS_DISABLED` until enabled. | `INFO,servo:<name>,<angle>,MOVING`, `ACK,<seq>,OK`, and later `INFO,servo:<name>,<angle>,DONE` |
+| `ENABLE,<seq>,<0\|1>` | `1`: power every servo that is still limp at rest (swing 0, gripper 10, buncher 0); a servo already powered by `HOLD` stays where it is. `0`: let them all go limp. `HELLO` also lets them go limp. | `INFO,actuators:ON\|OFF` then `ACK,<seq>,OK` |
+| `HOLD,<seq>,<SWING\|GRIP\|BUNCH>,<angle>` | Power one limp servo holding `angle` (0-180), leaving the others alone. A servo cannot report its position: it stays still only if `angle` is where it already sits, otherwise it jumps there at full speed. Refused with `ALREADY_ON` if that servo is powered. | `INFO,servo:<name>,<angle>,HELD` then `ACK,<seq>,OK` |
+| `SERVO,<seq>,<SWING\|GRIP\|BUNCH>,<angle>,<ms_per_deg>` | Move one servo. `angle` 0-180. `ms_per_deg` 0-99; 0 jumps. Refused with `ACTUATORS_DISABLED` until that servo is powered (`ENABLE` or `HOLD`). | `INFO,servo:<name>,<angle>,MOVING`, `ACK,<seq>,OK`, and later `INFO,servo:<name>,<angle>,DONE` |
 | `STOP,<seq>` | Halt every servo where it is. | `INFO,servo:STOP`, `ACK,<seq>,OK`, then `INFO,servo:<name>,<angle>,STOPPED` for each servo that was moving |
 
 ### Arduino → Laptop
@@ -69,7 +70,8 @@ laptop always sends height with one decimal and confidence with two.
 | `TOO_LONG` | More than 63 characters. |
 | `STALE` | `seq` older than the last accepted one (late or reordered packet). |
 | `BAD_VERSION` | `HELLO` with a protocol version other than 1. |
-| `ACTUATORS_DISABLED` | `HARVEST` (always), or `SERVO` before `ENABLE,<seq>,1`. |
+| `ACTUATORS_DISABLED` | `HARVEST` (always), or `SERVO` for a servo that is not powered (no `ENABLE,<seq>,1` or `HOLD` yet). |
+| `ALREADY_ON` | `HOLD` for a servo that is already powered. |
 
 ## Sequence numbers and state machine
 

@@ -43,6 +43,7 @@ class Command(StrEnum):
     HARVEST = "HARVEST"
     LEDS = "LEDS"
     ENABLE = "ENABLE"
+    HOLD = "HOLD"
     SERVO = "SERVO"
     STOP = "STOP"
 
@@ -50,7 +51,7 @@ class Command(StrEnum):
 LED_COLORS = ("OFF", "R", "G", "B")
 SERVO_NAMES = ("SWING", "GRIP", "BUNCH")
 SERVO_MAX_DEG = 180
-GRIP_MIN_DEG = 10  # gripper fully open; the firmware rejects anything lower
+SERVO_REST_DEG = {"SWING": 0, "GRIP": 10, "BUNCH": 0}  # where ENABLE powers them up
 SERVO_MAX_MS_PER_DEG = 99
 
 
@@ -77,6 +78,7 @@ class ErrorCode(StrEnum):
     STALE = "STALE"
     BAD_VERSION = "BAD_VERSION"
     ACTUATORS_DISABLED = "ACTUATORS_DISABLED"
+    ALREADY_ON = "ALREADY_ON"
 
 
 @dataclass(frozen=True)
@@ -174,9 +176,8 @@ def pack_enable(seq: int, on: bool) -> bytes:
 def _check_servo(name: str, angle: int, ms_per_deg: int) -> None:
     if name not in SERVO_NAMES:
         raise ValueError(f"servo must be one of {SERVO_NAMES}, got {name!r}")
-    low = GRIP_MIN_DEG if name == "GRIP" else 0
-    if isinstance(angle, bool) or not isinstance(angle, int) or not low <= angle <= SERVO_MAX_DEG:
-        raise ValueError(f"{name} angle must be a whole number {low}..{SERVO_MAX_DEG}: {angle!r}")
+    if isinstance(angle, bool) or not isinstance(angle, int) or not 0 <= angle <= SERVO_MAX_DEG:
+        raise ValueError(f"{name} angle must be a whole number 0..{SERVO_MAX_DEG}: {angle!r}")
     if (
         isinstance(ms_per_deg, bool)
         or not isinstance(ms_per_deg, int)
@@ -190,6 +191,13 @@ def pack_servo(seq: int, name: str, angle: int, ms_per_deg: int) -> bytes:
     _check_seq(seq)
     _check_servo(name, angle, ms_per_deg)
     return _line(Command.SERVO, seq, name, angle, ms_per_deg)
+
+
+def pack_hold(seq: int, name: str, angle: int) -> bytes:
+    """Power one limp servo holding `angle`: it stays put if that is where it sits."""
+    _check_seq(seq)
+    _check_servo(name, angle, 0)
+    return _line(Command.HOLD, seq, name, angle)
 
 
 def pack_stop(seq: int) -> bytes:
@@ -254,6 +262,7 @@ def parse_command(line: bytes | str) -> ParsedCommand:
         Command.STATUS: 3,
         Command.ENABLE: 3,
         Command.LEDS: 4,
+        Command.HOLD: 4,
         Command.SERVO: 5,
         Command.RESULT: 6,
     }.get(cmd, 2)
@@ -273,6 +282,13 @@ def parse_command(line: bytes | str) -> ParsedCommand:
         raise ProtocolError(f"bad LED colours {args!r}")
     if cmd is Command.ENABLE and args[0] not in ("0", "1"):
         raise ProtocolError(f"bad enable flag {args[0]!r}")
+    if cmd is Command.HOLD:
+        try:
+            if not args[1].isdigit():
+                raise ValueError("angle must be digits")
+            _check_servo(args[0], int(args[1]), 0)
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
     if cmd is Command.SERVO:
         try:
             if not (args[1].isdigit() and args[2].isdigit()):
@@ -373,6 +389,8 @@ class ArduinoLink:
         self._handshaken = False
         self.port: str | None = None
         self.seq = 0
+        # Last angle the firmware reported for each servo; None = limp.
+        self.servo_angles: dict[str, int | None] = dict.fromkeys(SERVO_NAMES)
         self.lcd: tuple[str, str] | None = None  # last display text echoed by firmware
         self.last_tx = ""
         self.last_rx = ""
@@ -402,6 +420,7 @@ class ArduinoLink:
             # be sent before HELLO, which resets the session (and disables the servos).
             with self._lock:
                 self._ser, self.port, self.seq = ser, port, 0
+                self.servo_angles = dict.fromkeys(SERVO_NAMES)  # HELLO disables the servos
                 self._handshaken = False
                 # The Uno reboots when the port opens: wait for its spontaneous READY.
                 booted = self._wait(
@@ -514,10 +533,28 @@ class ArduinoLink:
         return self.request(lambda s: pack_leds(s, top, bottom))
 
     def enable_actuators(self, on: bool) -> Reply:
-        """Power the servos at rest (swing 0, gripper open), or let them go limp."""
+        """Power the limp servos at rest (swing 0, gripper open; a servo that is already
+        held stays where it is), or let every servo go limp."""
         reply = self.request(lambda s: pack_enable(s, on))
         if reply.kind is ReplyKind.ERROR:
             raise LinkError(f"Arduino refused ENABLE: {reply.detail}")
+        self.servo_angles = {
+            name: (SERVO_REST_DEG[name] if angle is None else angle) if on else None
+            for name, angle in self.servo_angles.items()
+        }
+        return reply
+
+    def hold_servo(self, name: str, angle: int) -> Reply:
+        """Power one limp servo holding `angle`, leaving the others as they are.
+
+        A servo cannot report its position: it stays put only if `angle` is where it
+        already sits, otherwise it jumps there at full speed.
+        """
+        _check_servo(name, angle, 0)
+        reply = self.request(lambda s: pack_hold(s, name, angle))
+        if reply.kind is ReplyKind.ERROR:
+            raise LinkError(f"Arduino refused HOLD {name} {angle}: {reply.detail}")
+        self.servo_angles[name] = angle
         return reply
 
     def move_servo(
@@ -543,6 +580,8 @@ class ArduinoLink:
                 SERVO_MAX_DEG * ms_per_deg / 1000 + settle_timeout_s,
                 locked=True,
             )
+        # No report: the firmware keeps stepping to the target, so assume it gets there.
+        self.servo_angles[name] = int(done.detail.split(",")[1]) if done else angle
         if done is None:
             raise LinkError(f"{name} move to {angle} did not finish (no DONE from the Arduino)")
         if done.detail.endswith(",STOPPED"):

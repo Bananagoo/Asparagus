@@ -49,7 +49,7 @@ static const uint8_t LED_BOTTOM_PINS[3] = {2, 3, 4};  // LED 1, bottom: colour
 // Buncher on D10 added 2026-12-02 (same servo model as the other two; untested range).
 static const uint8_t SERVO_PINS[SERVO_COUNT] = {11, 12, 10};
 // rest: swing at camera, gripper open, buncher at 0
-static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_MIN_DEG, 0};
+static const uint8_t SERVO_REST_DEG[SERVO_COUNT] = {0, GRIP_REST_DEG, 0};
 
 struct Axis {
   Servo servo;
@@ -95,17 +95,28 @@ static void reportServo(uint8_t i, const __FlashStringHelper* what) {
   Serial.println(what);
 }
 
-// Power the servos at their rest angles, or let them go limp.
-static void setServosEnabled(bool on) {
+// Power one servo holding `angle`. A servo cannot report where it is: it stays put
+// only if `angle` is where it already sits, otherwise it jumps there at full speed.
+static void powerServo(uint8_t i, int angle) {
+  Axis& a = axes[i];
+  a.moving = false;
+  a.angle = a.target = angle;
+  a.servo.write(angle);  // set the pulse before attaching: no jump to 90
+  a.servo.attach(SERVO_PINS[i]);
+}
+
+// Keep the servos in step with the protocol state (bit i of `powered`): a servo that
+// should be powered and is not (ENABLE) starts at its rest angle; the others go limp.
+static void syncServos(uint8_t powered) {
   for (uint8_t i = 0; i < SERVO_COUNT; i++) {
     Axis& a = axes[i];
-    a.moving = false;
-    if (on && !a.servo.attached()) {
-      a.angle = a.target = SERVO_REST_DEG[i];
-      a.servo.write(a.angle);  // set the pulse before attaching: no jump to 90
-      a.servo.attach(SERVO_PINS[i]);
-    } else if (!on && a.servo.attached()) {
+    bool want = (powered >> i) & 1;
+    if (want && !a.servo.attached()) {
+      powerServo(i, SERVO_REST_DEG[i]);
+    } else if (!want && a.servo.attached()) {
+      a.moving = false;
       a.servo.detach();
+      digitalWrite(SERVO_PINS[i], LOW);  // detach can leave the pin mid-pulse
     }
   }
 }
@@ -166,7 +177,13 @@ void setup() {
   }
   setLed(LED_TOP_PINS, LED_OFF);
   setLed(LED_BOTTOM_PINS, LED_OFF);
-  setServosEnabled(false);  // limp until the laptop enables them
+  // A limp servo's signal pin is driven LOW, never left floating: a floating signal
+  // wire picks up the pulses on the pin next to it, and the limp servo then follows
+  // the powered one (seen on the robot 2026-12-09, buncher D10 and swing D11).
+  for (uint8_t i = 0; i < SERVO_COUNT; i++) {
+    pinMode(SERVO_PINS[i], OUTPUT);
+    digitalWrite(SERVO_PINS[i], LOW);
+  }
   Serial.begin(SERIAL_BAUD);
   proto_init(&state);
   reader_init(&reader);
@@ -204,8 +221,9 @@ void loop() {
     if (result.reply[0] != '\0') Serial.println(result.reply);
     if (result.action == ACT_STOP) stopServos();
     if (result.action == ACT_SERVO) startMove(result.arg1, result.arg2, result.arg3);
-    // ENABLE and HELLO both change state.enabled: keep the servos in step with it.
-    if (state.enabled != axes[0].servo.attached()) setServosEnabled(state.enabled);
+    if (result.action == ACT_HOLD) powerServo(result.arg1, result.arg2);
+    // ENABLE and HELLO change state.powered: keep the servos in step with it.
+    syncServos(state.powered);
   }
   stepServos();
   if (!silenceShown && millis() - lastRxMs > LAPTOP_SILENCE_MS) {

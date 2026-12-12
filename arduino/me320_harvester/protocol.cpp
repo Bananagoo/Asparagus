@@ -21,7 +21,7 @@ const char* const PROTO_SERVO_NAMES[] = {"SWING", "GRIP", "BUNCH"};
 
 void proto_init(ProtoState* state) {
   state->lastSeq = 0;
-  state->enabled = false;
+  state->powered = 0;
 }
 
 void reader_init(LineReader* reader) {
@@ -146,7 +146,7 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
       reply_error(out, 0, "BAD_VERSION");
     } else {
       state->lastSeq = 0;  // new laptop session
-      state->enabled = false;  // servos must be enabled again, on purpose
+      state->powered = 0;  // servos must be powered again, on purpose
       snprintf(out->reply, PROTO_LINE_MAX, "READY,%d", PROTO_VERSION);
       show(out, "LAPTOP LINKED", "WAITING RESULT");
     }
@@ -159,7 +159,7 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
     expected = 2;
   } else if (strcmp(cmd, "STATUS") == 0 || strcmp(cmd, "ENABLE") == 0) {
     expected = 3;
-  } else if (strcmp(cmd, "LEDS") == 0) {
+  } else if (strcmp(cmd, "LEDS") == 0 || strcmp(cmd, "HOLD") == 0) {
     expected = 4;
   } else if (strcmp(cmd, "SERVO") == 0) {
     expected = 5;
@@ -205,11 +205,17 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
     reply_error(out, seq, "BAD_FIELD");
     return;
   }
+  if (strcmp(cmd, "HOLD") == 0) {
+    a1 = index_in(tok[2], PROTO_SERVO_NAMES, COUNT(PROTO_SERVO_NAMES));
+    if (a1 < 0 || !parse_small(tok[3], 3, SERVO_MAX_DEG, &a2)) {
+      reply_error(out, seq, "BAD_FIELD");
+      return;
+    }
+  }
   if (strcmp(cmd, "SERVO") == 0) {
     a1 = index_in(tok[2], PROTO_SERVO_NAMES, COUNT(PROTO_SERVO_NAMES));
     if (a1 < 0 || !parse_small(tok[3], 3, SERVO_MAX_DEG, &a2) ||
-        !parse_small(tok[4], 2, SERVO_MAX_MS_PER_DEG, &a3) ||
-        (a1 == SERVO_GRIP && a2 < GRIP_MIN_DEG)) {
+        !parse_small(tok[4], 2, SERVO_MAX_MS_PER_DEG, &a3)) {
       reply_error(out, seq, "BAD_FIELD");
       return;
     }
@@ -239,11 +245,23 @@ void proto_handle_line(ProtoState* state, char* line, bool actuatorsEnabled, Pro
       reply_error(out, seq, "ACTUATORS_DISABLED");
       return;
     }
-    state->enabled = a1 == 1;
+    state->powered = a1 == 1 ? (uint8_t)((1 << SERVO_COUNT) - 1) : 0;
     out->action = ACT_ENABLE;
     snprintf(out->info, PROTO_LINE_MAX, "actuators:%s", a1 == 1 ? "ON" : "OFF");
+  } else if (strcmp(cmd, "HOLD") == 0) {
+    if (!actuatorsEnabled) {
+      reply_error(out, seq, "ACTUATORS_DISABLED");
+      return;
+    }
+    if (state->powered & (1 << a1)) {  // a second HOLD would make it jump
+      reply_error(out, seq, "ALREADY_ON");
+      return;
+    }
+    state->powered |= (uint8_t)(1 << a1);
+    out->action = ACT_HOLD;
+    snprintf(out->info, PROTO_LINE_MAX, "servo:%s,%d,HELD", PROTO_SERVO_NAMES[a1], a2);
   } else if (strcmp(cmd, "SERVO") == 0) {
-    if (!actuatorsEnabled || !state->enabled) {
+    if (!actuatorsEnabled || !(state->powered & (1 << a1))) {
       reply_error(out, seq, "ACTUATORS_DISABLED");
       return;
     }

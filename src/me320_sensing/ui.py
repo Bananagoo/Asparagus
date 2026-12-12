@@ -68,7 +68,6 @@ from me320_sensing.harvest import alignment, run_pick, verdict
 from me320_sensing.models import Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
-    GRIP_MIN_DEG,
     SERVO_MAX_DEG,
     SIMULATED_PORT,
     ArduinoLink,
@@ -117,12 +116,25 @@ JOG_MOVES = (
     ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
     ("BUNCH", "Buncher", (("bunch_rest_deg", "Rest"), ("bunch_closed_deg", "Bunch"))),
 )
-# Per servo: (HarvestSettings field for its speed, field for its rest angle, lowest angle)
+NUDGE_STEPS = (-10, -5, -1, 1, 5, 10)  # degrees; small moves for finding a motor's limits
+# Per servo: (HarvestSettings field for its speed, field for its rest angle)
 SERVO_SETTINGS = {
-    "SWING": ("swing_ms_per_deg", "swing_rest_deg", 0),
-    "GRIP": ("grip_ms_per_deg", "grip_open_deg", GRIP_MIN_DEG),
-    "BUNCH": ("bunch_ms_per_deg", "bunch_rest_deg", 0),
+    "SWING": ("swing_ms_per_deg", "swing_rest_deg"),
+    "GRIP": ("grip_ms_per_deg", "grip_open_deg"),
+    "BUNCH": ("bunch_ms_per_deg", "bunch_rest_deg"),
 }
+
+
+def _typed(box: QSpinBox) -> int:
+    """The angle in `box`, with whatever was just typed applied and shown.
+
+    On macOS clicking a button does not take the focus from the box, so text the
+    box has not accepted yet would stay on screen while the value kept its old
+    number.
+    """
+    box.interpretText()
+    box.setValue(box.value())  # redraw the text even when the number did not change
+    return box.value()
 
 
 def _paint(button: QPushButton, color: str, font_px: int) -> None:
@@ -222,8 +234,8 @@ class MainWindow(QMainWindow):
         top.addStretch()
         self.harvest_enabled = QCheckBox("Arm enabled")
         self.harvest_enabled.setToolTip(
-            "Powers the servos: the arm moves to rest now, and DETECT + HARVEST picks "
-            "valid spears. Always off when the app starts."
+            "Powers the servos: any motor that is not already powered jumps to rest now, "
+            "and DETECT + HARVEST picks valid spears. Always off when the app starts."
         )
         self.harvest_enabled.setStyleSheet("font-size: 16px; font-weight: 600;")
         self.harvest_enabled.setChecked(False)  # never remembered: OFF at every start
@@ -344,6 +356,15 @@ class MainWindow(QMainWindow):
         connections = QGroupBox("Connections")
         self.connect_camera_button = QPushButton("Connect camera")
         self.connect_camera_button.clicked.connect(lambda: self.connect_camera(None))
+        self.rotate_camera_button = QPushButton("Rotate camera 90°")
+        self.rotate_camera_button.setToolTip(
+            "Turns the camera picture a quarter turn clockwise. The calibration is "
+            "cleared: it was made on the picture the other way up."
+            if not self.demo_mode
+            else "The SIMULATED camera is always upright."
+        )
+        self.rotate_camera_button.setEnabled(not self.demo_mode)
+        self.rotate_camera_button.clicked.connect(self.rotate_camera)
         self.connect_arduino_button = QPushButton("Connect Arduino")
         self.connect_arduino_button.setToolTip(
             "Finds the Uno by itself. To pick a port by hand: Advanced → Arduino."
@@ -351,6 +372,7 @@ class MainWindow(QMainWindow):
         self.connect_arduino_button.clicked.connect(self.connect_arduino_auto)
         row = QHBoxLayout(connections)
         row.addWidget(self.connect_camera_button)
+        row.addWidget(self.rotate_camera_button)
         row.addWidget(self.connect_arduino_button)
         row.addStretch()
 
@@ -406,11 +428,14 @@ class MainWindow(QMainWindow):
         _paint(self.test_button, BLUE, 22)
         self.test_button.clicked.connect(lambda: self.detect(allow_pick=False))
 
-        arm = QGroupBox("Move the arm by hand (needs Arm enabled)")
+        arm = QGroupBox("Move the motors by hand")
         grid = QGridLayout(arm)
         self.jog_buttons: dict[str, QPushButton] = {}
         self.angle_boxes: dict[str, QSpinBox] = {}
         self.go_buttons: dict[str, QPushButton] = {}
+        self.power_buttons: dict[str, QPushButton] = {}
+        self.nudge_buttons: dict[tuple[str, int], QPushButton] = {}
+        self.angle_labels: dict[str, QLabel] = {}
         preset_cols = max(len(moves) for _, _, moves in JOG_MOVES)
         for r, (servo, title, moves) in enumerate(JOG_MOVES):
             grid.addWidget(QLabel(title), r, 0)
@@ -420,23 +445,61 @@ class MainWindow(QMainWindow):
                 button.clicked.connect(lambda _=False, s=servo, f=field: self.jog(s, f))
                 self.jog_buttons[field] = button
                 grid.addWidget(button, r, c + 1)
-            _rate, rest_field, low = SERVO_SETTINGS[servo]
+            _rate, rest_field = SERVO_SETTINGS[servo]
             box = QSpinBox()
-            box.setRange(low, SERVO_MAX_DEG)
+            box.setRange(0, SERVO_MAX_DEG)
             box.setValue(getattr(self.settings.harvest, rest_field))
             box.setSuffix("°")
             box.setMinimumHeight(36)
-            box.setToolTip(f"Any angle {low}-{SERVO_MAX_DEG}, then Go")
+            # A typed angle outside the range becomes the nearest allowed one, on screen.
+            box.setCorrectionMode(QSpinBox.CorrectionMode.CorrectToNearestValue)
+            box.setToolTip(
+                f"Any angle 0-{SERVO_MAX_DEG}. Limp motor: the angle it is sitting at, "
+                "then Power on. Powered motor: where to send it, then Go."
+            )
+            power = QPushButton("Power on here")
+            power.setMinimumHeight(36)
+            power.setToolTip(
+                "Powers only this motor, holding the angle in the box. It stays still if "
+                "that is the angle it is sitting at; otherwise it jumps there at full speed."
+            )
+            power.clicked.connect(lambda _=False, s=servo, b=box: self.power_on(s, _typed(b)))
+            self.power_buttons[servo] = power
             go = QPushButton("Go")
             go.setMinimumHeight(36)
-            go.clicked.connect(lambda _=False, s=servo, b=box: self.move_to(s, b.value()))
+            go.clicked.connect(lambda _=False, s=servo, b=box: self.move_to(s, _typed(b)))
             self.angle_boxes[servo] = box
             self.go_buttons[servo] = go
             grid.addWidget(box, r, preset_cols + 1)
-            grid.addWidget(go, r, preset_cols + 2)
-        note = QLabel("Angles and timings: Advanced → Parameters → Harvest (arm).")
+            grid.addWidget(power, r, preset_cols + 2)
+            grid.addWidget(go, r, preset_cols + 3)
+            for c, delta in enumerate(NUDGE_STEPS):
+                nudge = QPushButton(f"{delta:+d}°")
+                nudge.setMinimumHeight(36)
+                nudge.setToolTip(f"Move {abs(delta)}° from where the motor is now")
+                nudge.clicked.connect(lambda _=False, s=servo, d=delta: self.nudge(s, d))
+                self.nudge_buttons[(servo, delta)] = nudge
+                grid.addWidget(nudge, r, preset_cols + 4 + c)
+            now = QLabel("now –")
+            now.setMinimumWidth(100)
+            now.setStyleSheet("font-size: 20px; font-weight: 700;")
+            now.setToolTip("The absolute angle this motor was last moved to")
+            self.angle_labels[servo] = now
+            grid.addWidget(now, r, preset_cols + 4 + len(NUDGE_STEPS))
+        self.limp_button = QPushButton("All motors off (limp)")
+        self.limp_button.setMinimumHeight(36)
+        self.limp_button.setToolTip(
+            "Cuts the signal to every motor. Also switches Arm enabled off."
+        )
+        self.limp_button.clicked.connect(self.all_motors_off)
+        grid.addWidget(self.limp_button, len(JOG_MOVES), 0, 1, preset_cols + 1)
+        note = QLabel(
+            "A motor only stays still at power-on if the angle in its box is where it is "
+            "sitting. Saved angles and timings: Advanced → Parameters → Harvest (arm)."
+        )
         note.setStyleSheet(f"color: {MUTED};")
-        grid.addWidget(note, len(JOG_MOVES), 0, 1, preset_cols + 3)
+        note.setWordWrap(True)
+        grid.addWidget(note, len(JOG_MOVES), preset_cols + 1, 1, 4 + len(NUDGE_STEPS))
 
         tools = QGroupBox("Tools")
         tools_row = QHBoxLayout(tools)
@@ -668,6 +731,21 @@ class MainWindow(QMainWindow):
                 )
 
         self._run(grabber.start, done, "Connect camera")
+
+    def rotate_camera(self) -> None:
+        """Turn every camera frame a further quarter turn clockwise (Calibration tab)."""
+        if self.demo_mode or self.busy or self.picking:
+            return
+        camera = self.settings.camera
+        camera.rotate_deg = (camera.rotate_deg + 90) % 360
+        self.log(f"Camera picture rotated to {camera.rotate_deg}° clockwise.")
+        if self.cal is not None:  # made on the picture the other way up
+            self.cal = self.cal_image = None
+            self.log("Calibration cleared: calibrate again on the rotated picture.", "WARN")
+        if self.grabber is not None:
+            self.connect_camera(self.camera_index)  # reopen: the frame size may have changed
+        else:
+            self._update_status()
 
     def disconnect_camera(self) -> None:
         if self.grabber is not None:
@@ -1117,7 +1195,7 @@ class MainWindow(QMainWindow):
                 revert()
             return
         if on:
-            self.log("Enabling harvesting: servos powered, arm moving to rest.", "WARN")
+            self.log("Enabling harvesting: motors not already powered jump to rest.", "WARN")
 
         def done(_reply) -> None:
             self.log(
@@ -1132,9 +1210,43 @@ class MainWindow(QMainWindow):
         """Move one servo to one of its preset positions (Testing tab)."""
         self.move_to(servo, getattr(self.settings.harvest, field))
 
+    def power_on(self, servo: str, angle: int) -> None:
+        """Power one limp motor holding `angle`, leaving the others alone (Testing tab)."""
+        if self.picking or not self.link.connected or self.link.servo_angles[servo] is not None:
+            return
+        self.log(f"Powering {servo} at {angle}: it jumps if that is not where it sits.", "WARN")
+        self._serial(
+            lambda: self.link.hold_servo(servo, angle),
+            lambda _reply: self.log(f"{servo} powered, holding {angle}."),
+            "Power on",
+        )
+
+    def all_motors_off(self) -> None:
+        """Let every motor go limp, and switch harvesting off (Testing tab)."""
+        if self.picking or not self.link.connected:
+            return
+        self.harvest_enabled.blockSignals(True)
+        self.harvest_enabled.setChecked(False)
+        self.harvest_enabled.blockSignals(False)
+        self._update_detect_label()
+        self._serial(
+            lambda: self.link.enable_actuators(False),
+            lambda _reply: self.log("All motors off: servos limp."),
+            "Motors off",
+        )
+
+    def nudge(self, servo: str, delta: int) -> None:
+        """Move one servo `delta` degrees from its last reported angle (Testing tab)."""
+        now = self.link.servo_angles[servo]
+        if now is None:  # limp: power it on first
+            return
+        target = max(0, min(SERVO_MAX_DEG, now + delta))
+        if target != now:
+            self.move_to(servo, target)
+
     def move_to(self, servo: str, angle: int) -> None:
         """Move one servo to `angle` at its configured speed (Testing tab)."""
-        if self.picking or not (self.link.connected and self.harvest_enabled.isChecked()):
+        if self.picking or not self.link.connected or self.link.servo_angles[servo] is None:
             return
         rate = getattr(self.settings.harvest, SERVO_SETTINGS[servo][0])
 
@@ -1417,14 +1529,25 @@ class MainWindow(QMainWindow):
 
         ready = cal is not None and cal.valid and not problems and not cal.missing_steps
         self.tabs.setTabText(0, "1  Calibration ✓" if ready else "1  Calibration")
-        arm_ready = self.link.connected and self.harvest_enabled.isChecked()
-        for button in (*self.jog_buttons.values(), *self.go_buttons.values()):
-            button.setEnabled(arm_ready)
+        connected = self.link.connected
+        self.limp_button.setEnabled(connected)
+        for servo, _title, moves in JOG_MOVES:  # a motor can be moved once it is powered
+            angle = self.link.servo_angles[servo] if connected else None
+            self.angle_labels[servo].setText("now –" if angle is None else f"now {angle}°")
+            self.power_buttons[servo].setEnabled(connected and angle is None)
+            self.go_buttons[servo].setEnabled(angle is not None)
+            for field, _text in moves:
+                self.jog_buttons[field].setEnabled(angle is not None)
+            for delta in NUDGE_STEPS:
+                self.nudge_buttons[(servo, delta)].setEnabled(angle is not None)
         self.connect_arduino_button.setText(
             "Arduino connected ✓" if self.link.connected else "Connect Arduino"
         )
         self.connect_camera_button.setText(
             "Reconnect camera" if g is not None and not g.error else "Connect camera"
+        )
+        self.rotate_camera_button.setText(
+            f"Rotate camera 90°  (now {self.settings.camera.rotate_deg}°)"
         )
 
         ok, todo = "✓", "✗"

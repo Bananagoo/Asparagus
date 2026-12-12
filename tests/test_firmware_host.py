@@ -190,7 +190,7 @@ ACTUATOR_CORPUS = [
     b"SERVO,13,GRIP,172,3\n",  # duplicate: not applied twice
     b"SERVO,14,SWING,180,0\n",
     b"SERVO,15,SWING,181,4\n",
-    b"SERVO,16,GRIP,9,3\n",  # gripper's open limit is 10
+    b"SERVO,16,GRIP,9,3\n",  # below the gripper's rest angle: allowed since 2026-12-09
     b"SERVO,17,GRIP,10,3\n",
     b"SERVO,18,ARM,90,3\n",
     b"SERVO,19,SWING,90\n",
@@ -244,11 +244,11 @@ def test_firmware_built_without_actuators_cannot_be_enabled(host_binary):
 
 
 def test_angles_outside_the_tested_range_are_rejected(host_binary):
-    data = b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,181,4\nSERVO,3,GRIP,9,3\nSERVO,4,GRIP,10,3\n"
+    data = b"HELLO,1\nENABLE,1,1\nSERVO,2,SWING,181,4\nSERVO,3,GRIP,9,3\nSERVO,4,GRIP,0,3\n"
     assert _replies(run_firmware(host_binary, data, actuators=True)) == [
         "ACK,1,OK",
         "ERROR,2,BAD_FIELD",
-        "ERROR,3,BAD_FIELD",
+        "ACK,3,OK",  # the gripper has no lower limit of its own (removed 2026-12-09)
         "ACK,4,OK",
     ]
 
@@ -320,3 +320,54 @@ def test_fuzzed_actuator_input_matches_python_mirror(host_binary):
     data = b"".join(lines)
     for actuators in (False, True):
         assert run_firmware(host_binary, data, actuators) == run_python(data, actuators)
+
+
+# ------------------------------------------------ HOLD: power one servo (added 2026-12-09)
+
+HOLD_CORPUS = [
+    b"HELLO,1\n",
+    b"HOLD,1,BUNCH,40\n",
+    b"SERVO,2,BUNCH,45,3\n",
+    b"SERVO,3,SWING,98,4\n",  # the swing is still limp
+    b"HOLD,4,BUNCH,90\n",  # already powered: would jump
+    b"HOLD,5,GRIP,9\n",  # below the gripper's rest angle: allowed
+    b"HOLD,6,GRIP,10\n",
+    b"HOLD,7,SWING,181\n",
+    b"HOLD,8,ARM,90\n",
+    b"HOLD,9,SWING\n",
+    b"HOLD,10,SWING,90,3\n",
+    b"HOLD,11,SWING,090\n",
+    b"ENABLE,12,1\n",  # powers the rest (the swing) at rest
+    b"SERVO,13,SWING,98,4\n",
+    b"HOLD,14,SWING,90\n",
+    b"ENABLE,15,0\n",
+    b"SERVO,16,BUNCH,45,3\n",  # limp again
+    b"HOLD,17,BUNCH,45\n",
+    b"HOLD,17,BUNCH,45\n",  # duplicate
+    b"HOLD,18,SWING,20\nHELLO,1\nSERVO,1,SWING,25,4\n",  # a new session lets go
+]
+
+
+@pytest.mark.parametrize("actuators", [False, True])
+def test_hold_corpus_matches_python_mirror(host_binary, actuators):
+    data = b"".join(HOLD_CORPUS)
+    assert run_firmware(host_binary, data, actuators) == run_python(data, actuators)
+
+
+def test_hold_powers_one_servo_where_it_is_and_leaves_the_others_limp(host_binary):
+    data = b"HELLO,1\nHOLD,1,BUNCH,40\nSERVO,2,BUNCH,41,3\nSERVO,3,SWING,5,4\nHOLD,4,BUNCH,90\n"
+    out = run_firmware(host_binary, data, actuators=True)
+    assert out[-7:] == [
+        "INFO,servo:BUNCH,40,HELD",
+        "ACK,1,OK",
+        "INFO,servo:BUNCH,41,MOVING",
+        "ACK,2,OK",
+        "INFO,servo:BUNCH,41,DONE",
+        "ERROR,3,ACTUATORS_DISABLED",
+        "ERROR,4,ALREADY_ON",
+    ]
+
+
+def test_hold_is_refused_without_actuators(host_binary):
+    out = run_firmware(host_binary, b"HELLO,1\nHOLD,1,BUNCH,40\n", actuators=False)
+    assert _replies(out) == ["ERROR,1,ACTUATORS_DISABLED"]

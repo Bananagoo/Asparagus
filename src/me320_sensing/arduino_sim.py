@@ -29,13 +29,13 @@ _EXPECTED_FIELDS = {
     "STATUS": 3,
     "ENABLE": 3,
     "LEDS": 4,
+    "HOLD": 4,
     "SERVO": 5,
     "RESULT": 6,
 }
 _LED_NAMES = ("OFF", "R", "G", "B")
 _SERVO_NAMES = ("SWING", "GRIP", "BUNCH")
 SERVO_REST_DEG = {"SWING": 0, "GRIP": 10, "BUNCH": 0}  # where the firmware powers the servos up
-GRIP_MIN_DEG = 10
 
 
 def _small(token: str, max_digits: int, maximum: int) -> int | None:
@@ -62,7 +62,6 @@ class SimulatedFirmware:
         self.actuators_enabled = actuators_enabled
         self.last_seq = 0
         self.lcd = ("", "")
-        self.enabled = False  # servos powered (ENABLE,<seq>,1)
         self.leds = ("OFF", "OFF")  # top, bottom
         self.servo: dict[str, int | None] = dict.fromkeys(_SERVO_NAMES)  # None = limp
         self.moves: list[tuple[str, int, int]] = []  # (servo, angle, ms_per_deg) accepted
@@ -145,14 +144,13 @@ class SimulatedFirmware:
         if cmd == "ENABLE" and _small(tokens[2], 1, 1) is None:
             return [f"ERROR,{seq},BAD_FIELD"]
         angle = rate = None
+        if cmd == "HOLD":
+            angle = _small(tokens[3], 3, 180)
+            if tokens[2] not in _SERVO_NAMES or angle is None:
+                return [f"ERROR,{seq},BAD_FIELD"]
         if cmd == "SERVO":
             angle, rate = _small(tokens[3], 3, 180), _small(tokens[4], 2, 99)
-            if (
-                tokens[2] not in _SERVO_NAMES
-                or angle is None
-                or rate is None
-                or (tokens[2] == "GRIP" and angle < GRIP_MIN_DEG)
-            ):
+            if tokens[2] not in _SERVO_NAMES or angle is None or rate is None:
                 return [f"ERROR,{seq},BAD_FIELD"]
 
         if seq == self.last_seq:
@@ -177,8 +175,15 @@ class SimulatedFirmware:
                 return [f"ERROR,{seq},ACTUATORS_DISABLED"]
             self._set_enabled(on)
             out = [f"INFO,actuators:{'ON' if on else 'OFF'}"]
+        elif cmd == "HOLD":
+            if not self.actuators_enabled:
+                return [f"ERROR,{seq},ACTUATORS_DISABLED"]
+            if self.servo[tokens[2]] is not None:
+                return [f"ERROR,{seq},ALREADY_ON"]
+            self.servo[tokens[2]] = angle
+            out = [f"INFO,servo:{tokens[2]},{angle},HELD"]
         elif cmd == "SERVO":
-            if not (self.actuators_enabled and self.enabled):
+            if not (self.actuators_enabled and self.servo[tokens[2]] is not None):
                 return [f"ERROR,{seq},ACTUATORS_DISABLED"]
             self.servo[tokens[2]] = angle
             self.moves.append((tokens[2], angle, rate))
@@ -196,9 +201,15 @@ class SimulatedFirmware:
         self.last_seq = seq
         return [*out, f"ACK,{seq},OK", *after]
 
+    @property
+    def enabled(self) -> bool:
+        """Every servo is powered (ENABLE,<seq>,1, or a HOLD for each)."""
+        return all(angle is not None for angle in self.servo.values())
+
     def _set_enabled(self, on: bool) -> None:
-        self.enabled = on
-        self.servo = dict(SERVO_REST_DEG) if on else dict.fromkeys(_SERVO_NAMES)
+        """ENABLE: power the limp servos at rest (a held one stays), or let all go limp."""
+        for name, angle in self.servo.items():
+            self.servo[name] = (SERVO_REST_DEG[name] if angle is None else angle) if on else None
 
 
 class SimulatedSerial:

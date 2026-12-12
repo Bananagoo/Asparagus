@@ -270,6 +270,75 @@ def test_swatch_step_refuses_a_calibration_from_a_different_image_size(monkeypat
         w.close()
 
 
+class _SidewaysCapture:
+    """Stands in for cv2.VideoCapture: 1280x720 frames, brighter towards the right."""
+
+    def isOpened(self):  # noqa: N802 - OpenCV API name
+        return True
+
+    def set(self, _prop, _value):
+        return True
+
+    def get(self, _prop):
+        return 30.0
+
+    def read(self):
+        import numpy as np
+
+        row = np.linspace(0, 255, 1280).astype(np.uint8)
+        return True, np.dstack([np.tile(row, (720, 1))] * 3)
+
+    def release(self):
+        pass
+
+
+def test_rotate_button_turns_the_live_picture_and_clears_the_calibration(monkeypatch):
+    import numpy as np
+
+    from me320_sensing import calibration as calib
+    from me320_sensing import camera
+
+    monkeypatch.setattr(camera.cv2, "VideoCapture", lambda _index, _backend: _SidewaysCapture())
+    w = make_window(demo=False)
+    try:
+        assert w.rotate_camera_button.isEnabled()
+        w.connect_camera(0)
+        assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
+        assert (w.grabber.info.width, w.grabber.info.height) == (1280, 720)
+        w.cal = calib.BoardCalibration(True, (), (), 1280, 720, homography=np.eye(3))
+        w.cal_image = np.zeros((720, 1280, 3), np.uint8)
+
+        w.rotate_camera_button.click()
+        assert w.settings.camera.rotate_deg == 90
+        assert w.cal is None and w.cal_image is None  # made on the unrotated picture
+        assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
+        assert (w.grabber.info.width, w.grabber.info.height) == (720, 1280)
+        assert wait(lambda: w.grabber.latest() is not None)
+        image = w.grabber.latest().image
+        assert image.shape == (1280, 720, 3)
+        assert image[0].mean() < 5 and image[-1].mean() > 250  # right edge is now the bottom
+        assert wait(lambda: "now 90°" in w.rotate_camera_button.text())
+
+        for expected in (180, 270, 0):  # a full turn comes back to the start
+            w.rotate_camera_button.click()
+            assert w.settings.camera.rotate_deg == expected
+            assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
+        assert (w.grabber.info.width, w.grabber.info.height) == (1280, 720)
+    finally:
+        w.close()
+
+
+def test_rotate_button_is_off_for_the_simulated_camera():
+    w = harvest_window()
+    try:
+        assert not w.rotate_camera_button.isEnabled()
+        w.rotate_camera()  # even called directly: the demo calibration assumes upright
+        assert w.settings.camera.rotate_deg == 0
+        assert w.cal is not None
+    finally:
+        w.close()
+
+
 # ------------------------------------------------ one-click detect and harvest
 
 
@@ -563,8 +632,7 @@ def test_each_motor_can_be_sent_to_a_typed_angle():
     w = harvest_window()
     try:
         assert set(w.angle_boxes) == set(w.go_buttons) == {"SWING", "GRIP", "BUNCH"}
-        assert w.angle_boxes["GRIP"].minimum() == 10  # the firmware rejects lower
-        assert w.angle_boxes["BUNCH"].minimum() == 0
+        assert all(b.minimum() == 0 for b in w.angle_boxes.values())  # gripper too
         assert all(b.maximum() == 180 for b in w.angle_boxes.values())
         assert not w.go_buttons["BUNCH"].isEnabled()
         w.harvest_enabled.setChecked(True)
@@ -579,6 +647,150 @@ def test_each_motor_can_be_sent_to_a_typed_angle():
             ("GRIP", 120, hs.grip_ms_per_deg),
             ("BUNCH", 135, hs.bunch_ms_per_deg),
         ]
+    finally:
+        w.close()
+
+
+def test_nudge_buttons_move_a_motor_a_few_degrees_from_where_it_is():
+    w = harvest_window()
+    try:
+        assert set(w.nudge_buttons) == {
+            (s, d) for s in ("SWING", "GRIP", "BUNCH") for d in (-10, -5, -1, 1, 5, 10)
+        }
+        assert not w.nudge_buttons[("BUNCH", 1)].isEnabled()
+        assert w.angle_labels["BUNCH"].text() == "now –"
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: w.nudge_buttons[("BUNCH", 1)].isEnabled())
+        assert w.angle_labels["BUNCH"].text() == "now 0°"
+        for delta in (5, 1, 1, -5, 10, 10, -10):
+            w.nudge_buttons[("BUNCH", delta)].click()
+            assert wait(lambda: not w.picking)
+        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 12}
+        assert [m[:2] for m in firmware_of(w).moves] == [
+            ("BUNCH", 5),
+            ("BUNCH", 6),
+            ("BUNCH", 7),
+            ("BUNCH", 2),
+            ("BUNCH", 12),
+            ("BUNCH", 22),
+            ("BUNCH", 12),
+        ]
+        assert wait(lambda: w.angle_labels["BUNCH"].text() == "now 12°")
+    finally:
+        w.close()
+
+
+def test_nudges_start_from_a_preset_and_stop_at_the_limits():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: w.nudge_buttons[("SWING", 5)].isEnabled())
+        w.jog_buttons["swing_release_deg"].click()  # 180
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 180 and not w.picking)
+        w.nudge_buttons[("SWING", -1)].click()
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 179 and not w.picking)
+        w.nudge_buttons[("SWING", 5)].click()  # clamped to 180
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 180 and not w.picking)
+        sent = len(firmware_of(w).moves)
+        w.nudge_buttons[("SWING", 5)].click()  # already at the top: nothing sent
+        wait(lambda: False, 0.3)
+        assert len(firmware_of(w).moves) == sent
+        for expected in (5, 0):  # the gripper can go below its rest angle of 10
+            w.nudge_buttons[("GRIP", -5)].click()
+            assert wait(lambda e=expected: firmware_of(w).servo["GRIP"] == e and not w.picking)
+        sent = len(firmware_of(w).moves)
+        w.nudge_buttons[("GRIP", -5)].click()  # already at 0: nothing sent
+        wait(lambda: False, 0.3)
+        assert len(firmware_of(w).moves) == sent
+    finally:
+        w.close()
+
+
+def test_one_motor_can_be_powered_where_it_sits_without_enabling_the_arm():
+    w = harvest_window()
+    try:
+        assert set(w.power_buttons) == {"SWING", "GRIP", "BUNCH"}
+        assert wait(lambda: w.power_buttons["BUNCH"].isEnabled())  # after the status refresh
+        assert not w.go_buttons["BUNCH"].isEnabled()
+        w.angle_boxes["BUNCH"].setValue(40)
+        w.power_buttons["BUNCH"].click()
+        assert wait(lambda: firmware_of(w).servo == {"SWING": None, "GRIP": None, "BUNCH": 40})
+        assert wait(lambda: w.go_buttons["BUNCH"].isEnabled())
+        assert firmware_of(w).moves == []  # held where it is: nothing was told to move
+        assert not w.harvest_enabled.isChecked()
+        assert not w.power_buttons["BUNCH"].isEnabled()
+        assert w.angle_labels["BUNCH"].text() == "now 40°"
+        assert w.jog_buttons["bunch_closed_deg"].isEnabled()
+        assert w.power_buttons["SWING"].isEnabled()  # the others are still limp
+        assert not w.go_buttons["SWING"].isEnabled()
+        assert not w.jog_buttons["swing_spear_deg"].isEnabled()
+        assert not w.nudge_buttons[("GRIP", 1)].isEnabled()
+        w.nudge_buttons[("BUNCH", 1)].click()
+        assert wait(lambda: firmware_of(w).servo["BUNCH"] == 41 and not w.picking)
+        w.limp_button.click()
+        assert wait(lambda: firmware_of(w).servo["BUNCH"] is None)
+        assert wait(lambda: w.power_buttons["BUNCH"].isEnabled())
+        assert w.angle_labels["BUNCH"].text() == "now –"
+    finally:
+        w.close()
+
+
+def test_enabling_the_arm_leaves_a_powered_motor_where_it_is():
+    w = harvest_window()
+    try:
+        w.angle_boxes["BUNCH"].setValue(40)
+        w.power_buttons["BUNCH"].click()
+        assert wait(lambda: firmware_of(w).servo["BUNCH"] == 40)
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 40})
+        assert wait(lambda: w.go_buttons["SWING"].isEnabled())
+        assert not w.power_buttons["SWING"].isEnabled()
+        w.limp_button.click()
+        assert wait(lambda: firmware_of(w).servo["SWING"] is None)
+        assert wait(lambda: not w.harvest_enabled.isChecked())
+    finally:
+        w.close()
+
+
+def test_motors_cannot_be_powered_without_the_arduino():
+    w = connected_demo_window()
+    try:
+        assert not w.power_buttons["BUNCH"].isEnabled()
+        assert not w.limp_button.isEnabled()
+    finally:
+        w.close()
+
+
+def test_a_typed_angle_is_sent_as_shown_even_though_the_box_keeps_the_focus():
+    """On macOS a button click leaves the focus in the box. Typing 0 for the gripper
+    used to leave "0°" on screen and send nothing (it had a floor of 10 then): the
+    motor was not where the screen said."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    w = harvest_window()
+    try:
+        w.show()
+        box, go = w.angle_boxes["GRIP"], w.go_buttons["GRIP"]
+        w.power_buttons["GRIP"].click()
+        assert wait(lambda: go.isEnabled())
+        w.move_to("GRIP", 150)
+        assert wait(lambda: firmware_of(w).servo["GRIP"] == 150 and not w.picking)
+        for typed in ("0", "180", "7"):
+            box.setFocus()
+            box.selectAll()
+            QTest.keyClicks(box, typed)
+            QTest.mouseClick(go, Qt.MouseButton.LeftButton)
+            assert wait(lambda t=typed: firmware_of(w).servo["GRIP"] == int(t) and not w.picking)
+            assert box.text() == f"{typed}°"
+        w.limp_button.click()
+        assert wait(lambda: w.power_buttons["GRIP"].isEnabled())
+        box.setFocus()
+        box.selectAll()
+        QTest.keyClicks(box, "3")
+        QTest.mouseClick(w.power_buttons["GRIP"], Qt.MouseButton.LeftButton)
+        assert wait(lambda: firmware_of(w).servo["GRIP"] == 3)
+        assert box.text() == "3°"
     finally:
         w.close()
 

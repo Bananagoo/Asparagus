@@ -153,6 +153,23 @@ Dependencies (see `pyproject.toml`): `opencv-contrib-python` (OpenCV with ArUco)
 | `logs/detections.csv` | One row per detection: time, decision, height ± uncertainty, colour, base source, reasons, warnings, timing |
 | `captures/` | Snapshots and saved bursts (`burst_<time>/frame_N.png` + `result.txt`) |
 
+### Testing the three motors (swing, gripper, buncher)
+
+1. Start the UI: `uv run me320-sensing` with the real Arduino plugged in, or
+   `uv run me320-sensing --demo` to try it against the simulated one.
+2. Real board only: upload the current firmware first (see [§10](#10-arduino-and-lcd)).
+   Older firmware does not know the `HOLD` command that **Power on here** sends.
+3. On the **1 Calibration** tab click **Connect Arduino** (the Uno resets, about 2 s).
+4. Open the **2 Testing** tab, *Move the motors by hand*. Each motor has one row:
+   - **Power on here** powers only that motor, holding the angle typed in the box. Type
+     the angle the motor is sitting at so it stays still; any other angle makes it jump
+     there at full speed.
+   - Once powered, use the presets (Swing: Rest / At spear / Release; Gripper: Open /
+     Close; Buncher: Rest / Bunch), a typed angle + **Go**, or the ±1° / ±5° / ±10°
+     nudge buttons.
+   - **All motors off (limp)** lets every motor go limp again.
+5. The offline tests for all of this: `uv run pytest`.
+
 ### Demo walkthrough (5 minutes, no hardware)
 
 1. `uv run me320-sensing --demo`.

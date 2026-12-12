@@ -268,7 +268,7 @@ def test_enable_puts_servos_at_rest_then_moves_wait_for_done():
 
 @pytest.mark.parametrize(
     ("name", "angle", "rate"),
-    [("SWING", 181, 4), ("SWING", -1, 4), ("GRIP", 9, 3), ("ARM", 90, 3), ("SWING", 90, 100)],
+    [("SWING", 181, 4), ("SWING", -1, 4), ("GRIP", 181, 3), ("ARM", 90, 3), ("SWING", 90, 100)],
 )
 def test_bad_servo_requests_are_rejected_before_sending(name, angle, rate):
     link, firmware = actuator_link()
@@ -287,6 +287,43 @@ def test_bunch_servo_rests_at_zero_and_moves():
     assert firmware.moves == [("BUNCH", 90, 3)]
     link.enable_actuators(False)
     assert firmware.servo["BUNCH"] is None
+
+
+def test_link_remembers_where_each_servo_was_last_reported():
+    link, _firmware = actuator_link()
+    assert link.servo_angles == {"SWING": None, "GRIP": None, "BUNCH": None}  # limp
+    link.enable_actuators(True)
+    assert link.servo_angles == {"SWING": 0, "GRIP": 10, "BUNCH": 0}
+    link.move_servo("BUNCH", 37, ms_per_deg=3)
+    assert link.servo_angles == {"SWING": 0, "GRIP": 10, "BUNCH": 37}
+    link.enable_actuators(False)
+    assert link.servo_angles == {"SWING": None, "GRIP": None, "BUNCH": None}
+
+
+def test_hold_powers_one_servo_at_the_given_angle_without_moving_the_others():
+    link, firmware = actuator_link()
+    link.hold_servo("BUNCH", 40)
+    assert link.last_tx == "HOLD,1,BUNCH,40"
+    assert firmware.servo == {"SWING": None, "GRIP": None, "BUNCH": 40}
+    assert link.servo_angles == {"SWING": None, "GRIP": None, "BUNCH": 40}
+    link.move_servo("BUNCH", 41, ms_per_deg=3)
+    with pytest.raises(LinkError, match="ACTUATORS_DISABLED"):
+        link.move_servo("SWING", 5, ms_per_deg=4)
+    with pytest.raises(LinkError, match="ALREADY_ON"):
+        link.hold_servo("BUNCH", 90)
+    assert firmware.servo["BUNCH"] == 41
+    with pytest.raises(ValueError):
+        link.hold_servo("GRIP", 181)
+
+
+def test_enable_leaves_a_held_servo_where_it_is():
+    link, firmware = actuator_link()
+    link.hold_servo("BUNCH", 40)
+    link.enable_actuators(True)
+    assert firmware.servo == {"SWING": 0, "GRIP": 10, "BUNCH": 40}
+    assert link.servo_angles == {"SWING": 0, "GRIP": 10, "BUNCH": 40}
+    link.enable_actuators(False)
+    assert firmware.servo == {"SWING": None, "GRIP": None, "BUNCH": None}
 
 
 class NeverFinishes(SimulatedSerial):

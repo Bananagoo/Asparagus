@@ -185,7 +185,7 @@ def test_actuator_packets():
         lambda sl: sl.pack_leds(1, "g", "R"),
         lambda sl: sl.pack_servo(1, "SWING", 181, 4),
         lambda sl: sl.pack_servo(1, "SWING", 90.5, 4),
-        lambda sl: sl.pack_servo(1, "GRIP", 9, 3),
+        lambda sl: sl.pack_servo(1, "GRIP", -1, 3),
         lambda sl: sl.pack_servo(1, "ELBOW", 90, 3),
         lambda sl: sl.pack_servo(1, "SWING", 90, 100),
         lambda sl: sl.pack_servo(1, "SWING", 90, -1),
@@ -218,6 +218,18 @@ def test_actuator_commands_parse():
         ("SWING", "98", "4"),
     )
     assert sl.parse_command(b"LEDS,1,G,R\n").fields == ("G", "R")
-    for bad in (b"SERVO,5,SWING,98\n", b"LEDS,1,G\n", b"ENABLE,1,2\n", b"SERVO,1,GRIP,5,3\n"):
+    for bad in (b"SERVO,5,SWING,98\n", b"LEDS,1,G\n", b"ENABLE,1,2\n", b"SERVO,1,GRIP,181,3\n"):
         with pytest.raises(sl.ProtocolError):
             sl.parse_command(bad)
+
+
+def test_hold_packet():
+    from me320_sensing import serial_link as sl
+
+    assert sl.pack_hold(5, "BUNCH", 40) == b"HOLD,5,BUNCH,40\n"
+    assert sl.parse_command("HOLD,5,BUNCH,40").fields == ("BUNCH", "40")
+    with pytest.raises(ValueError):
+        sl.pack_hold(6, "GRIP", 181)
+    assert sl.pack_hold(6, "GRIP", 0) == b"HOLD,6,GRIP,0\n"
+    with pytest.raises(sl.ProtocolError):
+        sl.parse_command("HOLD,5,BUNCH,181")

@@ -17,7 +17,8 @@ enum ProtoAction {
   ACT_SHOW,             // update the display with lcd1/lcd2
   ACT_HARVEST_REQUEST,  // legacy single-shot request: still always refused
   ACT_LEDS,             // set the two status LEDs: arg1 = top, arg2 = bottom (ProtoLed)
-  ACT_ENABLE,           // arg1 = 1: power the servos at rest, 0: let them go limp
+  ACT_ENABLE,           // arg1 = 1: power the limp servos at rest, 0: let all go limp
+  ACT_HOLD,             // power servo arg1 (ProtoServo) holding arg2 degrees: no move
   ACT_SERVO,            // move servo arg1 (ProtoServo) to arg2 degrees at arg3 ms/degree
   ACT_STOP,             // halt every servo where it is
 };
@@ -26,12 +27,12 @@ enum ProtoLed { LED_OFF = 0, LED_R, LED_G, LED_B };
 enum ProtoServo { SERVO_SWING = 0, SERVO_GRIP, SERVO_BUNCH, SERVO_COUNT };
 
 #define SERVO_MAX_DEG 180
-#define GRIP_MIN_DEG 10  // gripper fully open; lower angles were never tested
+#define GRIP_REST_DEG 10  // gripper open: where ENABLE powers it (any angle 0-180 is accepted)
 #define SERVO_MAX_MS_PER_DEG 99
 
 struct ProtoState {
   unsigned long lastSeq;  // last sequence number that was ACKed OK (0 = none)
-  bool enabled;           // servos powered (ENABLE,<seq>,1); cleared by HELLO
+  uint8_t powered;        // bit i set: servo i is powered (ENABLE / HOLD); cleared by HELLO
 };
 
 struct ProtoResult {
