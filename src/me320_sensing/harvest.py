@@ -253,9 +253,10 @@ def run_pick(
     hs: HarvestSettings,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
 ) -> float:
     """Run one pick (see run_steps). Returns the seconds the pick took."""
-    return run_steps(link, pick_steps(hs), sleep, log)
+    return run_steps(link, pick_steps(hs), sleep, log, stopped)
 
 
 def clear_view(
@@ -263,9 +264,10 @@ def clear_view(
     hs: HarvestSettings,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
 ) -> float:
     """Swing the arm out of the picture before measuring (see run_steps)."""
-    return run_steps(link, clear_view_steps(hs), sleep, log)
+    return run_steps(link, clear_view_steps(hs), sleep, log, stopped)
 
 
 def return_to_wait(
@@ -273,6 +275,7 @@ def return_to_wait(
     hs: HarvestSettings,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
 ) -> float:
     """Swing back to the wait pose when the spear is not picked (see run_steps)."""
-    return run_steps(link, wait_pose_steps(hs), sleep, log)
+    return run_steps(link, wait_pose_steps(hs), sleep, log, stopped)

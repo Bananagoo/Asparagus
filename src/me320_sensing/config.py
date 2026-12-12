@@ -40,6 +40,10 @@ PRINT_CHECK_BAR_MM = 50.0
 
 # --- Competition rule ---
 HARVEST_THRESHOLD_MM = 80.0  # eligible only if strictly greater
+# The one pass rule of the mat pipeline. Spears come in 2.5 mm steps: one of exactly
+# 80.0 mm is rejected and 82.5 mm is the shortest that is picked, so the line sits
+# midway and a measurement may be up to 1.25 mm off either way without changing sides.
+PASS_LINE_MM = 81.25
 SPEAR_DIAMETER_MM = 10.0
 SPEAR_MIN_HEIGHT_MM = 60.0
 SPEAR_MAX_HEIGHT_MM = 100.0
@@ -154,14 +158,27 @@ class MatSettings:
     taper_mm: float = 15.0  # spear mm below the tip left out of the width measurement
     chip_inset_mm: float = 2.0  # colour boxes are sampled this far inside their outline
     roi_margin_mm: float = 4.0  # the automatic rectangle is the mat plus this much
+    # The analysed rectangle (image px, end exclusive) and the picture size it was set
+    # on. All zero: no rectangle. It is only used on a picture of that same size.
+    roi_x0: int = 0
+    roi_y0: int = 0
+    roi_x1: int = 0
+    roi_y1: int = 0
+    roi_image_width: int = 0
+    roi_image_height: int = 0
 
 
 @dataclass
 class DecisionSettings:
-    """Gates applied by decision.decide(). Defaults are conservative V1 guesses."""
+    """Gates applied by decision.decide() (old board) and decision.decide_on_mat()
+    (calibration mat). Defaults are conservative V1 guesses."""
 
-    threshold_mm: float = HARVEST_THRESHOLD_MM
-    max_uncertainty_mm: float = 5.0
+    threshold_mm: float = HARVEST_THRESHOLD_MM  # old board pipeline only
+    max_uncertainty_mm: float = 5.0  # old board pipeline only
+    # Mat pipeline: picked only if the measured height is above this line (and black).
+    pass_line_mm: float = PASS_LINE_MM
+    # Mat pipeline: a height less certain than this cannot tell 80 from 82.5 mm.
+    max_mat_uncertainty_mm: float = 1.25
     min_color_confidence: float = 0.6
     min_height_confidence: float = 0.5
 

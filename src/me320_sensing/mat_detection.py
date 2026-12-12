@@ -39,13 +39,14 @@ from me320_sensing.color import (
     spear_color_stats,
 )
 from me320_sensing.config import (
+    PASS_LINE_MM,
     AppSettings,
     CalibrationSettings,
     ColorSettings,
     DetectionSettings,
     MatSettings,
 )
-from me320_sensing.decision import decide
+from me320_sensing.decision import decide_on_mat
 from me320_sensing.detection import (
     FrameMeasurement,
     SpearAnalysis,
@@ -71,9 +72,6 @@ RIGHT_MARKER_IDS = frozenset(mat.MARKERS_MM) - LEFT_MARKER_IDS
 # Each column holds three markers, so four always include one from each side of the spear
 # zone: the fit never rests on one column alone.
 MIN_MARKERS = 4
-# Midway between a rejected 80.0 mm spear and the shortest picked one (82.5 mm). Only
-# drawn here; the pass rule itself lives with the decision code.
-PASS_LINE_MM = 81.25
 BASE_SOURCE = "80 mm line on the mat"
 # The printed 50 % grey reads about L* 54 when well exposed. Outside this range black or
 # white spears no longer differ from it by the foreground threshold.
@@ -603,7 +601,7 @@ def analyze_mat(
     name = nearest_reference(samples[len(samples) // 2] if samples else None, references)
     color = ColorEstimate(voted.color, voted.confidence, voted.warnings, name)
 
-    decision = decide(True, height_est, color, settings.decision)
+    decision = decide_on_mat(height_est, color, settings.decision)
     timings["total"] = (time.perf_counter() - t_start) * 1000
     analysis = SpearAnalysis(
         decision=decision,
@@ -639,9 +637,13 @@ def draw_mat_overlay(
     fit: MatFit,
     analysis: MatAnalysis | None = None,
     roi: Roi | None = None,
+    pass_line_mm: float = PASS_LINE_MM,
+    line_offset_mm: float = 0.0,
 ) -> np.ndarray:
     """Copy of `image` with the analysed rectangle, the mat's outline, the 80 mm line and
-    the pass line across the spear zone and, with an analysis, the tip and the result."""
+    the pass line across the spear zone and, with an analysis, the tip and the result.
+    Without an analysis the 80 mm line is drawn `line_offset_mm` (the operator's nudge)
+    from the printed one."""
     out = image.copy()
     roi = roi if roi is not None else fit.roi
     if roi is not None:
@@ -660,10 +662,12 @@ def draw_mat_overlay(
         cv2.line(out, _pt(a), _pt(b), colour, thickness, cv2.LINE_AA)
 
     result = analysis.analysis if analysis is not None else None
-    line_y = result.base_y_mm if result and result.base_y_mm is not None else mat.LINE_Y_MM
+    line_y = mat.LINE_Y_MM + line_offset_mm
+    if result is not None and result.base_y_mm is not None:
+        line_y = result.base_y_mm
     k = analysis.magnification if analysis and analysis.magnification else 1.0
     across(line_y, (255, 120, 0), 1)  # where an 80 mm tip appears
-    across(line_y - k * (PASS_LINE_MM - mat.REFERENCE_HEIGHT_MM), (60, 170, 60), 2)
+    across(line_y - k * (pass_line_mm - mat.REFERENCE_HEIGHT_MM), (60, 170, 60), 2)
     if result is None:
         return out
     geo = result.geometry

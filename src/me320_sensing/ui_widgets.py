@@ -127,16 +127,18 @@ class SwatchDialog(QDialog):
         image: np.ndarray,
         validate: Callable[[tuple[int, int, int, int]], list[str]],
         parent: QWidget | None = None,
+        title: str = "Select black PLA swatch",
+        help_html: str = (
+            "Drag a box <b>inside</b> the glued black PLA swatch, above the 100 mm line, "
+            "away from its edges, markers and any shiny spot."
+        ),
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Select black PLA swatch")
+        self.setWindowTitle(title)
         self.resize(1000, 640)
         self.roi: tuple[int, int, int, int] | None = None
         self._validate = validate
-        help_text = QLabel(
-            "Drag a box <b>inside</b> the glued black PLA swatch, above the 100 mm line, "
-            "away from its edges, markers and any shiny spot."
-        )
+        help_text = QLabel(help_html)
         help_text.setWordWrap(True)
         self.view = ImageView()
         self.view.set_image(image)
@@ -163,6 +165,31 @@ class SwatchDialog(QDialog):
         )
         self.status.setStyleSheet("color: #2e7d32;" if ok else "color: #c62828;")
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(ok)
+
+
+class RectangleDialog(SwatchDialog):
+    """Drag the rectangle the analysis is limited to, on a frozen frame. `validate`
+    returns the reasons the mat is not found inside a rectangle (none: accepted).
+    `roi` is (x, y, width, height) in image pixels, or None."""
+
+    def __init__(
+        self,
+        image: np.ndarray,
+        validate: Callable[[tuple[int, int, int, int]], list[str]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            image,
+            validate,
+            parent,
+            title="Adjust the analysed rectangle",
+            help_html=(
+                "Drag a rectangle around the <b>whole calibration mat</b>, with a little "
+                "room to spare. Only what is inside it is analysed, so keep other "
+                "markers, hands and the arm outside. OK is offered once the mat is found "
+                "inside the rectangle."
+            ),
+        )
 
 
 class SettingsForm(QWidget):

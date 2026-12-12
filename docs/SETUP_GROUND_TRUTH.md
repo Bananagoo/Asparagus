@@ -143,7 +143,14 @@ and the arm stays where it is.
 - With the gripper at rest the camera sees about 100 mm of width and spear heights of
   roughly 45-235 mm (estimated from one frame on 2026-11-26). The base junction and the
   tabletop are out of view.
-- Calibration board: `docs/calibration/ME320_Calibration_Board_v2_A4.pdf`.
+- Calibration mat: `docs/calibration/ME320_Calibration_Mat_A4.pdf`, mounted behind the
+  spear for the whole trial so that the tip of an 80 mm spear touches its line. The app
+  finds it in every frame (Setup tab → Find mat) and analyses only the rectangle around
+  it; nothing else in the picture matters. The older printed boards (`..._Board_A4.pdf`,
+  `..._Board_v2_A4.pdf`) are no longer used by the operator screens.
+- Pass rule: spears come in 2.5 mm steps; 80.0 mm is rejected and 82.5 mm is the shortest
+  picked, so the app compares the measured height with 81.25 mm. Only black spears are
+  picked; the top LED shows the height verdict, the bottom LED the colour verdict.
 
 ## Not yet recorded
 

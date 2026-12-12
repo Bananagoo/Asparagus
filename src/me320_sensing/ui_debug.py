@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from me320_sensing.calibration import BoardCalibration
-from me320_sensing.config import SPEAR_ZERO_Y_MM, AppSettings
+from me320_sensing import mat
+from me320_sensing.config import AppSettings
 from me320_sensing.detection import SpearAnalysis
+from me320_sensing.mat_detection import MatAnalysis
 from me320_sensing.ui_widgets import ImageView, SettingsForm
 
 
@@ -58,7 +59,7 @@ class CameraPanel(QWidget):
         load = QPushButton("Load image…")
         load.setToolTip("Analyse a saved photo instead of the live camera")
         load.clicked.connect(self.load_image_requested)
-        self.show_calibration = QCheckBox("Calibration overlay")
+        self.show_calibration = QCheckBox("Mat overlay")
         self.show_calibration.setChecked(True)
         self.show_detection = QCheckBox("Last detection overlay")
         self.info = QLabel("–")
@@ -94,22 +95,22 @@ def _fmt(v: float | None, digits: int = 2) -> str:
 
 
 class AlgorithmPanel(QWidget):
-    """What the algorithm saw and concluded for the last burst."""
+    """What the algorithm saw and concluded for the last burst, measured on the mat."""
+
+    COLUMNS = ["found", "x mm", "tip y mm", "width mm", "magnification", "L*", "C*"]
 
     def __init__(self) -> None:
         super().__init__()
         self.tabs = QTabWidget()
         self.overlay = ImageView("Run a detection")
-        self.rectified = ImageView("Rectified search region (board-aligned)")
+        self.rectified = ImageView("Rectified spear zone of the mat")
         self.mask = ImageView("Spear-pixel mask")
         self.tabs.addTab(self.overlay, "Result")
         self.tabs.addTab(self.rectified, "Rectified view")
         self.tabs.addTab(self.mask, "Mask")
 
-        self.frames = QTableWidget(0, 8)
-        self.frames.setHorizontalHeaderLabels(
-            ["found", "x mm", "tip y", "joint y", "cue", "width", "dL*", "C* / gain"]
-        )
+        self.frames = QTableWidget(0, len(self.COLUMNS))
+        self.frames.setHorizontalHeaderLabels(self.COLUMNS)
         self.frames.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.frames.setMaximumHeight(170)
         mono = QFont("Menlo")
@@ -121,32 +122,34 @@ class AlgorithmPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.tabs, 1)
-        layout.addWidget(QLabel("Per-frame measurements (burst):"))
+        layout.addWidget(QLabel("Per-frame measurements (burst), in mat mm:"))
         layout.addWidget(self.frames)
         layout.addWidget(self.summary, 1)
 
     def show_analysis(
-        self, a: SpearAnalysis, frame: np.ndarray, overlay: np.ndarray, cal: BoardCalibration
+        self, m: MatAnalysis, overlay: np.ndarray, spear_diameter_mm: float = 9.0
     ) -> None:
+        """Show one burst. Works for every outcome: mat not found (no rectified view,
+        no frames), no spear, or a full measurement."""
+        a, fit = m.analysis, m.fit
         self.overlay.set_image(overlay)
         self.rectified.set_image(_annotated_rectified(a))
         self.mask.set_image(None if a.debug_mask is None else a.debug_mask * 255)
-        swatch_l = cal.swatch.stats.lab_median[0] if cal.swatch else None
         self.frames.setRowCount(len(a.frames))
-        for r, m in enumerate(a.frames):
-            dl = c = None
-            if m.color_stats is not None:
-                c = m.color_stats.chroma_median
-                dl = m.color_stats.lab_median[0] - swatch_l if swatch_l is not None else None
+        for r, f in enumerate(a.frames):
+            lightness = chroma = None
+            if f.color_stats is not None:
+                lightness, chroma = f.color_stats.lab_median[0], f.color_stats.chroma_median
+            # What this frame alone says the mat's magnification is (width / real width).
+            k = f.width_mm / spear_diameter_mm if f.found and spear_diameter_mm > 0 else None
             cells = [
-                "yes" if m.found else f"no: {m.reason}",
-                _fmt(m.x_mm, 1),
-                _fmt(m.tip_y_mm),
-                _fmt(m.junction_y_mm),
-                m.junction_cue,
-                _fmt(m.width_mm),
-                _fmt(dl, 1),
-                f"{_fmt(c, 1)} / {_fmt(m.lighting_gain)}",
+                "yes" if f.found else f"no: {f.reason}",
+                _fmt(f.x_mm, 1),
+                _fmt(f.tip_y_mm),
+                _fmt(f.width_mm),
+                _fmt(k),
+                _fmt(lightness, 1),
+                _fmt(chroma, 1),
             ]
             for col, text in enumerate(cells):
                 self.frames.setItem(r, col, _item(text))
@@ -156,34 +159,55 @@ class AlgorithmPanel(QWidget):
         if a.height:
             lines.append(
                 f"height     {a.height.height_mm:.2f} ± {a.height.uncertainty_mm:.2f} mm  "
-                f"(base: {a.base_source}, 0 mm line at y={SPEAR_ZERO_Y_MM:.0f})"
+                f"(from: {a.base_source})"
             )
             lines += [f"  ± {k:<20} {v:5.2f} mm" for k, v in a.uncertainty_terms.items()]
             lines += [f"  warning  {w}" for w in a.height.warnings]
-        lines.append(f"colour     {a.color.color}  conf {a.color.confidence:.2f}")
+        name = f"  nearest box: {a.color.name}" if a.color.name else ""
+        lines.append(f"colour     {a.color.color}  conf {a.color.confidence:.2f}{name}")
         lines += [f"  note     {w}" for w in a.color.warnings]
+        if m.magnification is not None:
+            width = _fmt(m.stem_width_mat_mm)
+            lines.append(f"magnif.    {m.magnification:.3f}  (stem {width} mm wide on the mat)")
+        if fit.valid:
+            lines.append(
+                f"mat        {len(fit.marker_corners_px)}/{len(mat.MARKERS_MM)} markers, "
+                f"RMS {_fmt(fit.reprojection_rms_px)} px, {_fmt(fit.px_per_mat_mm)} px/mm"
+            )
+        else:
+            lines.append("mat        NOT FOUND: " + "; ".join(fit.problems))
+        lines += [f"  warning  {w}" for w in fit.warnings]
+        roi = m.roi
+        lines.append(
+            "rectangle  whole picture"
+            if roi is None
+            else f"rectangle  x {roi[0]}-{roi[2]}, y {roi[1]}-{roi[3]}"
+        )
+        if m.references:
+            lines.append(
+                "boxes L*   "
+                + ", ".join(f"{n} {s.lab_median[0]:.0f}" for n, s in m.references.items())
+            )
         lines.append("timing     " + ", ".join(f"{k} {v:.0f} ms" for k, v in a.timings_ms.items()))
         lines += list(a.notes)
         self.summary.setPlainText("\n".join(lines))
 
 
 def _annotated_rectified(a: SpearAnalysis) -> np.ndarray | None:
-    """Rectified view with the junction band, tip and base drawn (board mm axes)."""
+    """Rectified spear zone with the 80 mm line (blue) and the tip (magenta) drawn."""
     if a.debug_view is None or a.geometry is None:
         return None
     g = a.geometry
     img = a.debug_view.copy()
     w = img.shape[1]
-    for dy in (-2.0, 2.0):
-        y = int(round(g.row(SPEAR_ZERO_Y_MM + dy)))
-        cv2.line(img, (0, y), (w - 1, y), (160, 160, 160), 1)
+    if a.base_y_mm is not None:
+        y = int(round(g.row(a.base_y_mm)))
+        cv2.line(img, (0, y), (w - 1, y), (255, 120, 0), 1)
     if a.x_mm is not None and a.tip_y_mm is not None:
         cx = int(round((a.x_mm - g.x0_mm) * g.px_per_mm))
         half = int(10 * g.px_per_mm)
-        base_color = (60, 170, 60) if "joint" in a.base_source else (0, 140, 255)
-        for y_mm, color in ((a.tip_y_mm, (255, 0, 255)), (a.base_y_mm, base_color)):
-            y = int(round(g.row(y_mm)))
-            cv2.line(img, (cx - half, y), (cx + half, y), color, 2)
+        y = int(round(g.row(a.tip_y_mm)))
+        cv2.line(img, (cx - half, y), (cx + half, y), (255, 0, 255), 2)
     return img
 
 

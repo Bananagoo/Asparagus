@@ -1,9 +1,9 @@
 """ME-320 Sensing Lab main window.
 
 Layout: the live camera on the left; on the right the last result above three tabs
-(Calibration, Testing, Run). Dockable *advanced panels* (View menu, Ctrl+D) show every
+(Setup, Testing, Run). Dockable *advanced panels* (View menu, Ctrl+D) show every
 intermediate result of the algorithm, the parameters, the Arduino port and the log.
-Camera reading runs on the FrameGrabber thread; calibration/detection work runs on a
+Camera reading runs on the FrameGrabber thread; mat finding and detection run on a
 QThreadPool so the UI never blocks.
 """
 
@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import fields, replace
+from dataclasses import fields
 from pathlib import Path
 
 import cv2
@@ -45,8 +45,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from me320_sensing import calibration as calib
-from me320_sensing import demo
+from me320_sensing import mat, mat_sim
+from me320_sensing import mat_detection as md
 from me320_sensing.camera import (
     CameraError,
     FrameGrabber,
@@ -58,20 +58,15 @@ from me320_sensing.camera import (
 )
 from me320_sensing.config import (
     CAPTURE_DIR,
+    HARVEST_THRESHOLD_MM,
     LOG_DIR,
     SETTINGS_PATH,
     AppSettings,
     HarvestSettings,
 )
-from me320_sensing.detection import (
-    SpearAnalysis,
-    analyze_burst,
-    capture_backdrop_reference,
-    draw_detection_overlay,
-)
+from me320_sensing.detection import SpearAnalysis
 from me320_sensing.harvest import (
     ROUTINE,
-    alignment,
     clear_view,
     return_to_wait,
     run_bunch,
@@ -79,7 +74,7 @@ from me320_sensing.harvest import (
     run_pick,
     verdict,
 )
-from me320_sensing.models import Decision
+from me320_sensing.models import ColorClass, ColorEstimate, Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
     SERVO_MAX_DEG,
@@ -105,7 +100,7 @@ from me320_sensing.ui_debug import (
     LogPanel,
     ParametersPanel,
 )
-from me320_sensing.ui_widgets import ImageView, SwatchDialog
+from me320_sensing.ui_widgets import ImageView, RectangleDialog
 
 DECISION_COLORS = {
     Decision.ELIGIBLE: "#2e7d32",
@@ -179,6 +174,8 @@ BUNCH_FIELDS = (
     ("bunch_hold_s", "Hold open", " s", 30, 1),
 )
 AUTOSAVE_MS = 500  # routine edits are saved this long after the last change
+MAT_REFIT_S = 0.5  # the live view looks for the mat again this often
+ROI_FIELDS = ("roi_x0", "roi_y0", "roi_x1", "roi_y1", "roi_image_width", "roi_image_height")
 
 
 def _typed(box: QSpinBox) -> int:
@@ -250,17 +247,28 @@ class MainWindow(QMainWindow):
         self.demo_mode = demo_mode
         self.grabber: FrameGrabber | None = None
         self.camera_index: int | None = None
-        self.cal: calib.BoardCalibration | None = None
-        self.cal_image: np.ndarray | None = None
+        # The calibration mat as the live view last saw it (inside the rectangle, if one
+        # is set). None until Find mat is pressed or a rectangle exists.
+        self.mat_fit: md.MatFit | None = None
+        self._mat_fit_at = 0.0
+        # A rectangle set on SIMULATED frames must never reach the real robot (and the
+        # real one means nothing on simulated frames): demo mode starts without one and
+        # writes back the rectangle it found in the settings.
+        self._kept_roi = {f: getattr(settings.mat, f) for f in ROI_FIELDS}
+        if demo_mode:
+            for f in ROI_FIELDS:
+                setattr(settings.mat, f, 0)
+        self._mat_searched = False  # Find mat was pressed since the camera was connected
         self.last_frames: list[np.ndarray] = []
         self.last_analysis: SpearAnalysis | None = None
+        self.last_mat: md.MatAnalysis | None = None  # last_analysis with its mat fit
         self.busy = False
         self.picking = False  # the arm may be moving: other arm actions are refused
         # True while a detection owns the arm: it swung out of view to measure, and must
         # end with a pick or a return to the wait pose.
         self._arm_cycle = False
-        # Set by STOP ARM: a bunch checks it between moves, as a STOP that lands during a
-        # pause stops nothing on the Arduino.
+        # Set by STOP ARM: a pick, a bunch and the swings around a measurement check it
+        # between moves, as a STOP that lands during a pause stops nothing on the Arduino.
         self._arm_stop = threading.Event()
         self._led_testing = False
         self._sleep = time.sleep  # LED test pauses; tests replace it
@@ -277,7 +285,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("ME-320 Sensing Lab" + (" — SIMULATED DEMO" if demo_mode else ""))
         self.resize(1280, 820)
-        # Routine edits are saved by themselves, once the operator stops changing them.
+        # Routine and mat edits are saved by themselves, once the operator stops changing them.
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(AUTOSAVE_MS)
@@ -295,19 +303,19 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._space_pressed)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.stop_arm)
 
-        # A calibration is never loaded from an earlier session: the camera, lighting
-        # and board placement change, so every run starts by calibrating.
+        # Nothing measured is kept from an earlier session: the mat is found again in
+        # every frame. Only the analysed rectangle is remembered, for the same picture size.
         self.log("Demo mode: all frames are SIMULATED." if demo_mode else "Real camera mode.")
         self._update_status()
 
     # ---------------------------------------------------------------- layout
     def _build_run_view(self) -> None:
         """Top bar (status + arm safety), live camera on the left, and on the right
-        the last result above three tabs: Calibration, Testing, Run."""
+        the last result above three tabs: Setup, Testing, Run."""
         # ---- top bar: always visible
-        self.camera_pill, self.cal_pill, self.arduino_pill = QLabel(), QLabel(), QLabel()
+        self.camera_pill, self.mat_pill, self.arduino_pill = QLabel(), QLabel(), QLabel()
         top = QHBoxLayout()
-        for p in (self.camera_pill, self.cal_pill, self.arduino_pill):
+        for p in (self.camera_pill, self.mat_pill, self.arduino_pill):
             top.addWidget(p)
         top.addStretch()
         self.harvest_enabled = QCheckBox("Arm enabled")
@@ -364,16 +372,11 @@ class MainWindow(QMainWindow):
         self.color_label = QLabel("Colour: –")
         for lbl in (self.height_label, self.color_label):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("font-size: 24px;")
-        self.align_label = QLabel("")
-        self.align_label.setToolTip(
-            "Where the spear stands against the slot the gripper closes on. It does not "
-            "change the height or colour verdict."
-        )
+            lbl.setStyleSheet("font-size: 22px;")
         self.reason_label = QLabel("")
         self.warning_label = QLabel("")
         self.last_label = QLabel("")
-        for lbl in (self.align_label, self.reason_label, self.warning_label, self.last_label):
+        for lbl in (self.reason_label, self.warning_label, self.last_label):
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setWordWrap(True)
         self.reason_label.setStyleSheet("font-size: 15px;")
@@ -390,16 +393,16 @@ class MainWindow(QMainWindow):
         measures.addWidget(self.color_label)
         result_layout.addWidget(self.decision_label)
         result_layout.addLayout(measures)
-        for w in (self.align_label, self.reason_label, self.warning_label, self.last_label):
+        for w in (self.reason_label, self.warning_label, self.last_label):
             result_layout.addWidget(w)
 
         # ---- right, bottom: tabs
         self.tabs = QTabWidget()
         self.tabs.setStyleSheet("QTabBar::tab { font-size: 16px; padding: 8px 22px; }")
-        self.calibration_tab = self._build_calibration_tab()
+        self.setup_tab = self._build_setup_tab()
         self.testing_tab = self._build_testing_tab()
         self.run_tab = self._build_run_tab()
-        self.tabs.addTab(self.calibration_tab, "1  Calibration")
+        self.tabs.addTab(self.setup_tab, "1  Setup")
         self.tabs.addTab(self.testing_tab, "2  Testing")
         self.tabs.addTab(self.run_tab, "3  Run")
 
@@ -440,14 +443,15 @@ class MainWindow(QMainWindow):
         for box in central.findChildren(QAbstractSpinBox):
             box.installEventFilter(self._space_filter)
 
-    def _build_calibration_tab(self) -> QWidget:
+    def _build_setup_tab(self) -> QWidget:
+        """Connections and the calibration mat: what is done in the minute before a run."""
         connections = QGroupBox("Connections")
         self.connect_camera_button = QPushButton("Connect camera")
         self.connect_camera_button.clicked.connect(lambda: self.connect_camera(None))
         self.rotate_camera_button = QPushButton("Rotate camera 90°")
         self.rotate_camera_button.setToolTip(
-            "Turns the camera picture a quarter turn clockwise. The calibration is "
-            "cleared: it was made on the picture the other way up."
+            "Turns the camera picture a quarter turn clockwise. The mat rectangle is "
+            "cleared: it was set on the picture the other way up."
             if not self.demo_mode
             else "The SIMULATED camera is always upright."
         )
@@ -464,48 +468,90 @@ class MainWindow(QMainWindow):
         row.addWidget(self.connect_arduino_button)
         row.addStretch()
 
-        setup = QGroupBox("Calibrate (every session: nothing is remembered)")
-        grid = QGridLayout(setup)
-        self.step_buttons = {
-            "board": QPushButton("1. Calibrate board"),
-            "swatch": QPushButton("2. Sample black swatch"),
-            "backdrop": QPushButton("3. Remove board, capture backdrop"),
-        }
-        self.step_buttons["board"].clicked.connect(self.calibrate)
-        self.step_buttons["swatch"].clicked.connect(self.select_swatch)
-        self.step_buttons["backdrop"].clicked.connect(self.capture_backdrop)
-        self.step_labels = {k: QLabel("–") for k in self.step_buttons}
-        for r, key in enumerate(self.step_buttons):
-            self.step_buttons[key].setMinimumHeight(44)
-            self.step_labels[key].setStyleSheet("font-size: 15px;")
-            self.step_labels[key].setWordWrap(True)
-            grid.addWidget(self.step_buttons[key], r, 0)
-            grid.addWidget(self.step_labels[key], r, 1)
-        grid.setColumnStretch(1, 1)
-        self.ack_button = QPushButton("Acknowledge: same camera, new index")
-        self.ack_button.clicked.connect(self.acknowledge_camera_index)
-        self.ack_button.hide()
-        extra = QHBoxLayout()
-        extra.addWidget(self.ack_button)
-        if self.demo_mode:
-            quick = QPushButton("Use demo calibration")
-            quick.setToolTip("Runs all three steps on SIMULATED frames")
-            quick.clicked.connect(self.use_demo_calibration)
-            extra.addWidget(quick)
-        extra.addStretch()
-        grid.addLayout(extra, 3, 0, 1, 2)
-
-        hint = QLabel(
-            "Place the board so the yellow slot lines in the camera view sit where the "
-            "spear will stand. Then go to Testing."
+        mat_box = QGroupBox("Calibration mat")
+        self.find_mat_button = QPushButton("Find mat")
+        self.find_mat_button.setToolTip(
+            "Looks for the mat's markers in the whole picture and puts the analysed "
+            "rectangle around the mat. No spear is needed."
         )
-        hint.setWordWrap(True)
-        hint.setStyleSheet(f"color: {MUTED};")
+        self.find_mat_button.clicked.connect(self.find_mat)
+        self.adjust_roi_button = QPushButton("Adjust rectangle…")
+        self.adjust_roi_button.setToolTip(
+            "Drag a new rectangle on a frozen frame. Only what is inside it is analysed; "
+            "it is accepted only if the mat is found inside it."
+        )
+        self.adjust_roi_button.clicked.connect(self.adjust_rectangle)
+        self.reset_roi_button = QPushButton("Reset rectangle")
+        self.reset_roi_button.setToolTip(
+            "Forget the rectangle. Until Find mat is pressed again, a detection searches "
+            "the whole picture for the mat."
+        )
+        self.reset_roi_button.clicked.connect(self.reset_rectangle)
+        buttons = QHBoxLayout()
+        for button in (self.find_mat_button, self.adjust_roi_button, self.reset_roi_button):
+            button.setMinimumHeight(40)
+            buttons.addWidget(button)
+        buttons.addStretch()
+        self.mat_status = QLabel("")
+        self.mat_status.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.mat_status.setWordWrap(True)
+        self.roi_label = QLabel("")
+        self.roi_label.setStyleSheet(f"color: {MUTED};")
+        self.roi_label.setWordWrap(True)
+
+        ms = self.settings.mat
+        self.line_nudge_box = QDoubleSpinBox()
+        self.line_nudge_box.setRange(-5.0, 5.0)
+        self.line_nudge_box.setSingleStep(0.25)
+        self.line_nudge_box.setDecimals(2)
+        self.line_nudge_box.setSuffix(" mm")
+        self.line_nudge_box.setToolTip(
+            "Moves the 80 mm line this far down the mat (negative: up), for a mat that "
+            "is not glued exactly where an 80 mm tip appears. Saved by itself."
+        )
+        self.magnification_box = QDoubleSpinBox()
+        self.magnification_box.setRange(0.0, ms.max_magnification)
+        self.magnification_box.setSingleStep(0.05)
+        self.magnification_box.setDecimals(2)
+        self.magnification_box.setSpecialValueText("0 (measured)")
+        self.magnification_box.setToolTip(
+            "Camera-to-mat distance divided by camera-to-spear distance. 0: measured from "
+            f"each spear's width. Otherwise {ms.min_magnification:g} to "
+            f"{ms.max_magnification:g}. Saved by itself."
+        )
+        for box in (self.line_nudge_box, self.magnification_box):
+            box.setKeyboardTracking(False)  # a half-typed number is not a setting
+            box.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
+            box.setMinimumWidth(130)
+        self._refresh_mat_boxes()
+        self.line_nudge_box.valueChanged.connect(self._line_nudge_edited)
+        self.magnification_box.valueChanged.connect(self._magnification_edited)
+        form = QGridLayout()
+        form.addWidget(QLabel("80 mm line nudge"), 0, 0)
+        form.addWidget(self.line_nudge_box, 0, 1)
+        form.addWidget(QLabel("Mat magnification (0 = measure from each spear)"), 1, 0)
+        form.addWidget(self.magnification_box, 1, 1)
+        form.setColumnStretch(2, 1)
+
+        instructions = QLabel(
+            "Place the mat behind the spear so that the tip of an 80 mm spear touches "
+            "the line. Check it: an 80 mm spear must then read REJECT, with a red height "
+            f"LED. Only black spears taller than {self.settings.decision.pass_line_mm:g} mm "
+            "are picked."
+        )
+        instructions.setWordWrap(True)
+        instructions.setStyleSheet("font-size: 14px;")
+        mat_layout = QVBoxLayout(mat_box)
+        mat_layout.addLayout(buttons)
+        mat_layout.addWidget(self.mat_status)
+        mat_layout.addWidget(self.roi_label)
+        mat_layout.addLayout(form)
+        mat_layout.addWidget(instructions)
+
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addWidget(connections)
-        layout.addWidget(setup)
-        layout.addWidget(hint)
+        layout.addWidget(mat_box)
         layout.addStretch()
         return tab
 
@@ -865,7 +911,7 @@ class MainWindow(QMainWindow):
         return box
 
     def _build_debug_docks(self) -> None:
-        scenes = list(demo.DEMO_SCENES) if self.demo_mode else None
+        scenes = list(mat_sim.DEMO_SCENES) if self.demo_mode else None
         self.camera_panel = CameraPanel(scenes)
         self.camera_panel.show_detection.setChecked(True)  # the main view shows it too
         self.camera_panel.index.setValue(self.settings.camera.index)
@@ -986,7 +1032,7 @@ class MainWindow(QMainWindow):
     def _set_buttons_enabled(self, on: bool) -> None:
         self.detect_button.setEnabled(on)
         self.test_button.setEnabled(on)
-        for b in self.step_buttons.values():
+        for b in (self.find_mat_button, self.adjust_roi_button):
             b.setEnabled(on)
 
     def _camera_running(self) -> bool:
@@ -995,21 +1041,18 @@ class MainWindow(QMainWindow):
     def _require_camera(self) -> bool:
         if self._camera_running():
             return True
-        self.log("No camera running: connect one first (Calibration tab).", "WARN")
+        self.log("No camera running: connect one first (Setup tab).", "WARN")
         QMessageBox.information(
-            self, "No camera", "Connect a camera first (Calibration tab → Connect camera)."
+            self, "No camera", "Connect a camera first (Setup tab → Connect camera)."
         )
         return False
-
-    def _cal_camera_index(self) -> int | None:
-        return None if self.demo_mode else self.camera_index
 
     # ---------------------------------------------------------------- camera
     def connect_camera(self, index: int | None = None) -> None:
         self.disconnect_camera()
         if self.demo_mode:
             scene = self.camera_panel.scene.currentText()
-            source = GeneratedSource(lambda i: demo.render(scene, i), f"SIMULATED: {scene}")
+            source = GeneratedSource(lambda i: mat_sim.demo_frame(scene, i), f"SIMULATED: {scene}")
         else:
             index = self.camera_panel.index.value() if index is None else index
             self.settings.camera.index = index
@@ -1024,6 +1067,7 @@ class MainWindow(QMainWindow):
             self.log(
                 f"Camera: {info.name}, {info.width}x{info.height}, open {info.open_seconds:.1f} s"
             )
+            self._new_picture_source(info.width, info.height)
             for w in info.warnings:
                 self.log(w, "WARN")
             if info.controls:
@@ -1035,15 +1079,16 @@ class MainWindow(QMainWindow):
         self._run(grabber.start, done, "Connect camera")
 
     def rotate_camera(self) -> None:
-        """Turn every camera frame a further quarter turn clockwise (Calibration tab)."""
+        """Turn every camera frame a further quarter turn clockwise (Setup tab)."""
         if self.demo_mode or self.busy or self.picking:
             return
         camera = self.settings.camera
         camera.rotate_deg = (camera.rotate_deg + 90) % 360
         self.log(f"Camera picture rotated to {camera.rotate_deg}° clockwise.")
-        if self.cal is not None:  # made on the picture the other way up
-            self.cal = self.cal_image = None
-            self.log("Calibration cleared: calibrate again on the rotated picture.", "WARN")
+        if self._has_roi() or self._mat_searched:  # set on the picture the other way up
+            self._mat_searched = False
+            self._set_roi(None)
+            self.log("Mat rectangle cleared: press Find mat again on the rotated picture.", "WARN")
         if self.grabber is not None:
             self.connect_camera(self.camera_index)  # reopen: the frame size may have changed
         else:
@@ -1060,13 +1105,8 @@ class MainWindow(QMainWindow):
         if self.demo_mode and self.grabber is not None:
             src = self.grabber.source
             if isinstance(src, GeneratedSource):
-                src.set_generator(lambda i: demo.render(scene, i), f"SIMULATED: {scene}")
-                self.log(f"Demo scene: {scene} — {demo.DEMO_SCENES[scene].description}")
-
-    def _switch_demo_scene(self, scene: str) -> None:
-        """Demo convenience: show the scene a setup step needs."""
-        if self.demo_mode and self.camera_panel.scene.currentText() != scene:
-            self.camera_panel.scene.setCurrentText(scene)
+                src.set_generator(lambda i: mat_sim.demo_frame(scene, i), f"SIMULATED: {scene}")
+                self.log(f"Demo scene: {scene}")
 
     def load_image_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1086,148 +1126,128 @@ class MainWindow(QMainWindow):
         grabber.start()
         self.grabber = grabber
         self.log(f"Analysing loaded image {path} (repeated frame: no frame-to-frame variation).")
+        self._new_picture_source(image.shape[1], image.shape[0])
         self._update_status()
 
-    # ---------------------------------------------------------------- calibration
-    def calibrate(self) -> None:
-        if not self._require_camera():
-            return
-        self._switch_demo_scene("board")
-        grabber, info = self.grabber, self.grabber.info
+    # ---------------------------------------------------------------- calibration mat
+    def _has_roi(self) -> bool:
+        return self.settings.mat.roi_x1 > self.settings.mat.roi_x0
 
-        def work():
-            if self.demo_mode:
-                time.sleep(0.1)  # let the scene switch reach the grabber
-            images = [f.image for f in grabber.burst(3)]
-            image = np.median(np.stack(images), axis=0).astype(np.uint8)  # less noise
-            cal = calib.calibrate_board(
-                image,
-                self.settings.calibration,
-                camera_index=self._cal_camera_index(),
-                camera_name=info.name if info else "",
-                simulated=self.demo_mode or bool(info and info.simulated),
-            )
-            return cal, image
+    def _roi(self, width: int, height: int) -> md.Roi | None:
+        """The analysed rectangle, if one is set for a picture of this size."""
+        ms = self.settings.mat
+        if not self._has_roi() or (ms.roi_image_width, ms.roi_image_height) != (width, height):
+            return None
+        return (ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1)
 
-        def done(result) -> None:
-            cal, image = result
-            self.cal, self.cal_image = cal, image
-            if cal.valid:
-                self.log(
-                    f"Board calibrated: RMS {cal.reprojection_rms_px:.2f} px "
-                    f"(~{cal.reprojection_rms_mm:.2f} mm), {cal.px_per_mm_at_spear:.2f} px/mm"
-                )
-            else:
-                self.log("Calibration REJECTED: " + "; ".join(cal.problems), "ERROR")
-            for w in cal.warnings:
-                self.log(w, "WARN")
-
-        self._run(work, done, "Calibrate board")
-
-    def select_swatch(self) -> None:
-        if self.cal is None or not self.cal.valid:
-            QMessageBox.information(self, "Swatch", "Calibrate the board first.")
-            return
-        image = self.cal_image
-        if image is None:  # calibration was loaded from file: use a fresh frame
-            if not self._require_camera():
-                return
-            frame = self.grabber.latest()
-            image = None if frame is None else frame.image
-        if image is None:
-            return
-        cal = self.cal
-        if (cal.image_width, cal.image_height) != image.shape[1::-1]:
-            QMessageBox.information(
-                self,
-                "Swatch",
-                f"The saved calibration is for a {cal.image_width}x{cal.image_height} image; "
-                f"the camera now gives {image.shape[1]}x{image.shape[0]}. "
-                "Calibrate the board first.",
-            )
-            return
-        if cal.spec.swatch_rect_mm is not None:  # printed black square: no box to drag
-            sample, problems = calib.auto_select_swatch(cal, image, self.settings.calibration)
-            accepted = True
-        else:
-            dialog = SwatchDialog(image, lambda roi: calib.select_swatch(cal, image, roi)[1], self)
-            accepted = bool(dialog.exec()) and dialog.roi is not None
-            sample, problems = (
-                calib.select_swatch(cal, image, dialog.roi) if accepted else (None, [])
-            )
-        if accepted:
-            if sample is None:
-                self._fail("Swatch", "; ".join(problems))
-                return
-            self.cal = calib.with_swatch(cal, sample)
-            s = sample.stats
-            self.log(f"Swatch: L* {s.lab_median[0]:.1f}, C* {s.chroma_median:.1f}, {s.pixels} px")
+    def _set_roi(self, roi: md.Roi | None, width: int = 0, height: int = 0) -> None:
+        """Store the rectangle with the picture size it belongs to (None: no rectangle).
+        Saved shortly after, like a routine edit."""
+        ms = self.settings.mat
+        ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1 = (int(v) for v in roi or (0, 0, 0, 0))
+        ms.roi_image_width, ms.roi_image_height = (width, height) if roi else (0, 0)
+        self.mat_fit, self._mat_fit_at = None, 0.0  # the live view looks again at once
+        if not self.demo_mode:  # a simulated rectangle is not saved (see _settings_data)
+            self._save_timer.start()
         self._update_status()
 
-    def capture_backdrop(self) -> None:
-        if self.cal is None or not self.cal.valid:
-            QMessageBox.information(self, "Backdrop", "Calibrate the board first.")
-            return
-        if not self._require_camera():
-            return
-        self._switch_demo_scene("backdrop")
-        grabber, cal, det = self.grabber, self.cal, self.settings.detection
-
-        def work():
-            if self.demo_mode:
-                time.sleep(0.1)
-            frames = [f.image for f in grabber.burst(3)]
-            return capture_backdrop_reference(frames, cal, det)
-
-        def done(result) -> None:
-            ref, problems = result
-            if ref is None:
-                self._fail("Backdrop reference", "; ".join(problems))
-                return
-            self.cal = replace(self.cal, backdrop_reference=ref)
-            self.log(f"Backdrop reference: L* {ref.lab_median[0]:.1f}")
-
-        self._run(work, done, "Capture backdrop")
-
-    def use_demo_calibration(self) -> None:
-        self._run(demo.demo_calibration, self._set_demo_cal, "Demo calibration")
-
-    def _set_demo_cal(self, cal) -> None:
-        self.cal, self.cal_image = cal, demo.render("board")
-        self.log("SIMULATED calibration loaded (board, swatch, backdrop).")
-        self._switch_demo_scene("dark-healthy-long")
-
-    def acknowledge_camera_index(self) -> None:
-        if self.cal is not None:
+    def _new_picture_source(self, width: int, height: int) -> None:
+        """A camera or image was just connected: a rectangle set on another picture
+        size cannot be used on it."""
+        self.mat_fit, self._mat_fit_at, self._mat_searched = None, 0.0, False
+        ms = self.settings.mat
+        if self._has_roi() and (ms.roi_image_width, ms.roi_image_height) != (width, height):
             self.log(
-                f"Acknowledged: calibration from camera {self.cal.camera_index} used with "
-                f"camera {self.camera_index} (operator confirmed same device).",
+                f"Mat rectangle dropped: it was set on a {ms.roi_image_width}x"
+                f"{ms.roi_image_height} picture and this one is {width}x{height}. "
+                "Press Find mat.",
                 "WARN",
             )
-            self.cal = replace(self.cal, camera_index=self.camera_index)
-        self._update_status()
+            self._set_roi(None)
 
-    def save_calibration(self, path: Path, quiet: bool = False) -> None:
-        if self.cal is None:
-            self.log("No calibration to save.", "WARN")
+    def find_mat(self) -> None:
+        """Setup tab → Find mat: look for the mat in the whole picture and put the
+        analysed rectangle around it."""
+        if not self._require_camera():
             return
-        if self.demo_mode and not quiet:
-            path = path.with_name("demo_" + path.name)
-        calib.save_calibration(self.cal, path)
-        self.log(f"Calibration saved to {path}")
+        grabber, s = self.grabber, self.settings
 
-    def load_calibration(self, path: Path, quiet: bool = False) -> None:
-        if self.demo_mode:
-            path = path.with_name("demo_" + path.name)
-        try:
-            self.cal = calib.load_calibration(path)
-        except StorageError as exc:
-            if not quiet:
-                self._fail("Load calibration", str(exc))
+        def work():
+            images = [f.image for f in grabber.burst(3)]
+            image = np.median(np.stack(images), axis=0).astype(np.uint8)  # less noise
+            fit = md.find_mat(image, None, s.calibration)
+            return fit, md.default_roi(fit, image.shape, s.mat.roi_margin_mm)
+
+        def done(result) -> None:
+            fit, roi = result
+            self._mat_searched = True
+            if fit.valid and roi is not None:
+                self._set_roi(roi, fit.image_width, fit.image_height)
+                self.log(
+                    f"Mat found: {len(fit.marker_corners_px)}/{len(mat.MARKERS_MM)} markers, "
+                    f"{fit.px_per_mat_mm:.1f} px/mm, fit RMS {fit.reprojection_rms_px:.2f} px. "
+                    f"Rectangle set to x {roi[0]}-{roi[2]}, y {roi[1]}-{roi[3]}."
+                )
+            else:
+                kept = " The rectangle is unchanged." if self._has_roi() else ""
+                self.log("Mat not found: " + "; ".join(fit.problems) + "." + kept, "ERROR")
+            if not self._has_roi() or fit.valid:
+                self.mat_fit, self._mat_fit_at = fit, time.monotonic()  # shown at once
+            for w in fit.warnings:
+                self.log(w, "WARN")
+
+        self._run(work, done, "Find mat")
+
+    def adjust_rectangle(self) -> None:
+        """Setup tab → Adjust rectangle: drag a new one on a frozen frame."""
+        if self.busy or not self._require_camera():
             return
-        self.cal_image = None
-        self.log(f"Calibration loaded from {path} (created {self.cal.created_at})")
-        self._update_status()
+        frame = self.grabber.latest()
+        if frame is None:
+            return
+        image, cs = frame.image.copy(), self.settings.calibration
+
+        def problems(box: tuple[int, int, int, int]) -> list[str]:
+            x, y, w, h = box
+            fit = md.find_mat(image, (x, y, x + w, y + h), cs)
+            return [] if fit.valid else list(fit.problems) or ["mat not found"]
+
+        dialog = RectangleDialog(image, problems, self)
+        if dialog.exec() and dialog.roi is not None:
+            x, y, w, h = dialog.roi
+            self._mat_searched = True
+            self._set_roi((x, y, x + w, y + h), image.shape[1], image.shape[0])
+            self.log(f"Rectangle set by hand to x {x}-{x + w}, y {y}-{y + h}.")
+
+    def reset_rectangle(self) -> None:
+        """Setup tab → Reset rectangle: forget it (a detection then searches everything)."""
+        self._mat_searched = False
+        self._set_roi(None)
+        self.log("Rectangle reset: none set. Press Find mat to set it again.")
+
+    def _refresh_mat_boxes(self) -> None:
+        ms = self.settings.mat
+        for box, value in (
+            (self.line_nudge_box, ms.line_offset_mm),
+            (self.magnification_box, ms.mat_magnification),
+        ):
+            box.blockSignals(True)
+            box.setValue(value)
+            box.blockSignals(False)
+
+    def _line_nudge_edited(self, value: float) -> None:
+        self.settings.mat.line_offset_mm = float(value)
+        self._save_timer.start()
+
+    def _magnification_edited(self, value: float) -> None:
+        """0 (measure from each spear) or a real value: nothing in between."""
+        ms = self.settings.mat
+        if 0 < value < ms.min_magnification:
+            # Stepping up from 0 lands on the smallest real value; anything else on 0.
+            value = ms.min_magnification if ms.mat_magnification == 0 else 0.0
+        ms.mat_magnification = float(value)
+        self._refresh_mat_boxes()
+        self._save_timer.start()
 
     # ---------------------------------------------------------------- detection
     def _space_pressed(self) -> None:
@@ -1248,10 +1268,16 @@ class MainWindow(QMainWindow):
             return
         if self.busy or not self._require_camera():
             return
-        grabber, s, link = self.grabber, self.settings, self.link
+        grabber, s, link, stop = self.grabber, self.settings, self.link, self._arm_stop
         override = self.steady_override.isChecked()
-        cal = self.cal or calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
-        index = self._cal_camera_index()
+        info = grabber.info
+        roi = self._roi(info.width, info.height) if info is not None else None
+        if roi is None:
+            self.log(
+                "No mat rectangle set: the whole picture is searched for the mat "
+                "(Setup tab → Find mat).",
+                "WARN",
+            )
         # Only a Run-tab detection with the arm enabled moves the arm; any other
         # detection sends no servo command at all.
         move = allow_pick and self.harvest_enabled.isChecked() and link.connected
@@ -1267,9 +1293,12 @@ class MainWindow(QMainWindow):
                     self._log_bridge.message.emit(f"Could not switch the LEDs off: {exc}", "WARN")
             if move:
                 try:
-                    clear_view(link, s.harvest)
+                    # Pauses wake early on STOP, and a STOP in a pause ends the cycle.
+                    clear_view(link, s.harvest, sleep=stop.wait, stopped=stop.is_set)
                 except Exception as exc:  # refused, stopped or timed out: do not measure
                     return _ArmFailed(f"{type(exc).__name__}: {exc}")
+                if stop.is_set():  # pressed in the pause after the swing
+                    return _ArmFailed("stopped by the operator: nothing was measured")
                 t0 = time.perf_counter()  # timings below are for the measurement alone
             det = s.detection
             still, waited = grabber.wait_until_still(
@@ -1281,11 +1310,12 @@ class MainWindow(QMainWindow):
                 waited = -waited  # negative: judged although still moving
             frames = [f.image for f in grabber.burst(max(1, s.detection.burst_frames))]
             t_captured = time.perf_counter()
-            a = analyze_burst(frames, cal, s.detection, s.color, s.decision, index)
-            return frames, a, waited, (t_captured - t0) * 1000, (time.perf_counter() - t0) * 1000
+            m = md.analyze_mat(frames, s, roi)
+            return frames, m, waited, (t_captured - t0) * 1000, (time.perf_counter() - t0) * 1000
 
         self._arm_cycle = move
         if move:
+            stop.clear()  # a STOP pressed before this cycle must not end it
             self.picking = True  # from the first swing until the arm is back at wait
             self.log("Swinging the arm out of the camera's view to measure.")
         self.decision_label.setText("…")
@@ -1296,13 +1326,12 @@ class MainWindow(QMainWindow):
             self.log("No burst to re-analyse yet.", "WARN")
             return
         frames, s = self.last_frames, self.settings
-        cal = self.cal or calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
-        index = self._cal_camera_index()
+        roi = self._roi(frames[0].shape[1], frames[0].shape[0])
 
         def work():
             t0 = time.perf_counter()
-            a = analyze_burst(frames, cal, s.detection, s.color, s.decision, index)
-            return frames, a, None, 0.0, (time.perf_counter() - t0) * 1000
+            m = md.analyze_mat(frames, s, roi)
+            return frames, m, None, 0.0, (time.perf_counter() - t0) * 1000
 
         self.log("Re-analysing the last burst with current parameters…")
         # A re-analysis is for tuning: it must never light LEDs or move the arm.
@@ -1316,49 +1345,49 @@ class MainWindow(QMainWindow):
             self._show_not_steady(result)
             self._end_arm_cycle()
             return
-        frames, a, waited, capture_ms, total_ms = result
-        self.last_frames, self.last_analysis = frames, a
+        frames, m, waited, capture_ms, total_ms = result
+        a = m.analysis
+        self.last_frames, self.last_analysis, self.last_mat = frames, a, m
         d = a.decision
-        v = verdict(a, self.settings.decision.threshold_mm)
+        v = verdict(a, self.settings.decision.pass_line_mm)
         color = DECISION_COLORS[d.decision]
         self.decision_label.setText(str(d.decision))
         self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {color};")
         if a.height is not None:
-            limit = self.settings.decision.threshold_mm
-            mark = f"✓ over {limit:.0f} mm" if v.height_ok else f"✗ not over {limit:.0f} mm"
+            limit = HARVEST_THRESHOLD_MM
+            mark = (
+                f"✓ taller than {limit:.0f} mm"
+                if v.height_ok
+                else f"✗ not taller than {limit:.0f} mm"
+            )
             self.height_label.setText(
-                f"Height: {a.height.height_mm:.1f} ± {a.height.uncertainty_mm:.1f} mm   {mark}"
+                f"Height: {a.height.height_mm:.1f} ± {a.height.uncertainty_mm:.1f} mm\n{mark}"
             )
-            self.color_label.setText(
-                f"Colour: {a.color.color}  ({a.color.confidence:.2f})   "
-                + ("✓ black" if v.color_ok else "✗ not black")
-            )
+            self.color_label.setText(_colour_text(a.color))
         else:
-            self.height_label.setText("Height: –   no spear found")
+            self.height_label.setText("Height: –\nno spear found")
             self.color_label.setText("Colour: –")
         for label, ok in ((self.height_label, v.height_ok), (self.color_label, v.color_ok)):
             shade = "#757575" if not v.spear_found else (GREEN if ok else RED)
-            label.setStyleSheet(f"font-size: 24px; color: {shade};")
-        text, aligned = alignment(a.slot_offset_mm, self.settings.detection.slot_tolerance_mm)
-        self.align_label.setText(f"Position: {text}" if text else "")
-        self.align_label.setStyleSheet(
-            f"font-size: 18px; font-weight: 600; color: {GREEN if aligned else AMBER};"
-        )
-        self.reason_label.setText(d.reasons[0] if d.reasons else "")
-        warnings = list(d.warnings) + list(a.color.warnings)
+            label.setStyleSheet(f"font-size: 22px; color: {shade};")
+        reason = d.reasons[0] if d.reasons else ""
+        not_picked = v.spear_found and d.decision is not Decision.ELIGIBLE
+        self.reason_label.setText(f"Not picked: {reason}" if not_picked else reason)
+        warnings = list(d.warnings) + [w for w in a.color.warnings if w not in d.warnings]
         if waited is not None and waited < 0:
             warnings.insert(0, f"image never became still ({-waited:.1f} s): spear may be moving")
         self.warning_label.setText("\n".join(f"⚠ {w}" for w in warnings[:4]))
 
-        overlay = frames[-1]
-        if self.cal is not None and self.cal.homography is not None:
-            overlay = draw_detection_overlay(frames[-1], a, self.cal)
-        self.algorithm_panel.show_analysis(a, frames[-1], overlay, self.cal or _EMPTY_CAL)
+        overlay = md.draw_mat_overlay(
+            frames[-1], m.fit, m, m.roi, self.settings.decision.pass_line_mm
+        )
+        self.algorithm_panel.show_analysis(m, overlay, self.settings.mat.spear_diameter_mm)
         timing = f"capture {capture_ms:.0f} ms, total {total_ms:.0f} ms"
         if waited is not None:
             timing = f"still-wait {abs(waited):.2f} s, " + timing
         h = f"{a.height.height_mm:.1f}±{a.height.uncertainty_mm:.1f}" if a.height else "–"
-        self.log(f"{d.decision}: h={h} colour={a.color.color} — {d.reasons[0]} ({timing})")
+        colour = a.color.name if a.color.name else a.color.color
+        self.log(f"{d.decision}: h={h} colour={a.color.color} ({colour}) — {reason} ({timing})")
         self._log_csv(a, total_ms)
         if not act:
             return
@@ -1366,7 +1395,7 @@ class MainWindow(QMainWindow):
         if self.link.connected:
             self._report_and_pick(a, v, run)
         else:
-            self._record(run, a, v, _outcome(v))
+            self._record(run, a, v, _outcome(v, d.decision))
             self._end_arm_cycle()
 
     def _show_not_steady(self, result: _NotSteady) -> None:
@@ -1376,8 +1405,7 @@ class MainWindow(QMainWindow):
         self.height_label.setText("Height: –")
         self.color_label.setText("Colour: –")
         for label in (self.height_label, self.color_label):
-            label.setStyleSheet("font-size: 24px;")
-        self.align_label.setText("")
+            label.setStyleSheet("font-size: 22px;")
         self.reason_label.setText("")
         self.warning_label.setText(
             f"⚠ The image was still moving after {result.waited_s:.1f} s, so nothing was "
@@ -1387,22 +1415,26 @@ class MainWindow(QMainWindow):
 
     def _report_and_pick(self, a: SpearAnalysis, v, run: RunSession | None = None) -> None:
         """LEDs first, then, if this detection swung the arm out of view: the pick when
-        both are green, else back to the wait pose."""
-        d, link, hs = a.decision, self.link, self.settings.harvest
+        the decision is ELIGIBLE, else back to the wait pose. An UNKNOWN is never picked,
+        whatever the LEDs (which show the best estimate) say."""
+        d, link, hs, stop = a.decision, self.link, self.settings.harvest, self._arm_stop
         cycle = self._arm_cycle and self.harvest_enabled.isChecked()
         self._arm_cycle = False
-        pick = v.harvest and cycle
+        eligible = d.decision is Decision.ELIGIBLE and v.harvest
+        pick = eligible and cycle
+        reason = d.reasons[0] if d.reasons else str(d.decision)
         h = a.height.height_mm if a.height else None
         if not pick:
-            self._record(run, a, v, _outcome(v))
+            self._record(run, a, v, _outcome(v, d.decision))
 
         def work():
             link.set_leds(v.top_led, v.bottom_led)
             seconds = None
             if pick:
-                seconds = run_pick(link, hs)  # the recorded pick time: the pick alone
+                # The recorded pick time: the pick alone.
+                seconds = run_pick(link, hs, sleep=stop.wait, stopped=stop.is_set)
             elif cycle:
-                return_to_wait(link, hs)
+                return_to_wait(link, hs, sleep=stop.wait, stopped=stop.is_set)
             link.send_result(h, d.color, d.decision, d.confidence)  # LCD report only
             return seconds
 
@@ -1413,7 +1445,7 @@ class MainWindow(QMainWindow):
                 self._record(run, a, v, "harvested", seconds)
                 self._ready_for_next()
             elif cycle:
-                self.log("Not picked: arm back at the wait pose.")
+                self.log(f"Not picked: {reason}. Arm back at the wait pose.")
 
         def failed() -> None:
             self.picking = False
@@ -1421,9 +1453,11 @@ class MainWindow(QMainWindow):
                 self._record(run, a, v, "pick failed")
 
         if pick:
-            self.log("Both LEDs green: harvesting.")
-        elif v.harvest:
+            self.log("Black and taller than 80 mm: harvesting.")
+        elif eligible:
             self.log("Valid spear, arm not moved (Testing detect, or the arm is not enabled).")
+        elif not cycle and v.spear_found:
+            self.log(f"Not picked: {reason}.")
         if not cycle:
             self.picking = False  # e.g. Arm enabled was unticked while measuring
         what = "Harvest" if pick else ("Return to wait" if cycle else "Send result")
@@ -1435,7 +1469,7 @@ class MainWindow(QMainWindow):
         if not self._arm_cycle:
             return
         self._arm_cycle = False
-        link, hs = self.link, self.settings.harvest
+        link, hs, stop = self.link, self.settings.harvest, self._arm_stop
         if not (link.connected and self.harvest_enabled.isChecked()):
             self.picking = False
             return
@@ -1443,7 +1477,12 @@ class MainWindow(QMainWindow):
         def finished(*_args) -> None:
             self.picking = False
 
-        self._serial(lambda: return_to_wait(link, hs), finished, "Return to wait", on_fail=finished)
+        self._serial(
+            lambda: return_to_wait(link, hs, sleep=stop.wait, stopped=stop.is_set),
+            finished,
+            "Return to wait",
+            on_fail=finished,
+        )
 
     def _show_arm_failed(self, result: _ArmFailed) -> None:
         """The swing out of view failed or was stopped: nothing measured, nothing picked,
@@ -1541,14 +1580,13 @@ class MainWindow(QMainWindow):
 
     def _ready_for_next(self) -> None:
         """A spear was collected: clear its result so the screen is ready for the next."""
-        self.last_analysis = None  # also removes its outline from the live view
+        self.last_analysis = self.last_mat = None  # also removes its outline from the live view
         self.decision_label.setText("READY")
         self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {MUTED};")
         self.height_label.setText("Height: –")
         self.color_label.setText("Colour: –")
         for label in (self.height_label, self.color_label):
-            label.setStyleSheet("font-size: 24px;")
-        self.align_label.setText("")
+            label.setStyleSheet("font-size: 22px;")
         self.reason_label.setText("")
         self.warning_label.setText("")
 
@@ -1563,7 +1601,7 @@ class MainWindow(QMainWindow):
         if not self.link.connected:
             if on:
                 QMessageBox.information(
-                    self, "Harvesting", "Connect the Arduino first (Calibration tab)."
+                    self, "Harvesting", "Connect the Arduino first (Setup tab)."
                 )
                 revert()
             return
@@ -1600,7 +1638,7 @@ class MainWindow(QMainWindow):
     def _arm_refusal(self, servo: str | None = None) -> str | None:
         """Why a manual arm action cannot run now, or None if it can."""
         if not self.link.connected:
-            return "Connect the Arduino first (Calibration tab)."
+            return "Connect the Arduino first (Setup tab)."
         if self.picking:
             return "The arm is busy (pick, bunch or move): wait for it, or press STOP ARM."
         if servo is not None and self.link.servo_angles[servo] is None:
@@ -1714,7 +1752,7 @@ class MainWindow(QMainWindow):
     def led_test(self) -> None:
         """Both LEDs through red, green, blue, then off (Testing tab → Tools)."""
         if not self.link.connected:
-            self._refuse("LED test", "connect the Arduino first (Calibration tab).")
+            self._refuse("LED test", "connect the Arduino first (Setup tab).")
             return
         if self.picking or self.busy or self._led_testing:
             self._refuse("LED test", "a detection, pick or LED test is running: wait for it.")
@@ -1760,7 +1798,7 @@ class MainWindow(QMainWindow):
 
     def stop_arm(self) -> None:
         """Halt the servos where they are. Works while a pick is in progress."""
-        self._arm_stop.set()  # also ends a bunch between its moves
+        self._arm_stop.set()  # also ends a pick or a bunch in a pause between its moves
         if not self.link.connected:
             return
         self.log("STOP sent to the arm.", "WARN")
@@ -1812,8 +1850,16 @@ class MainWindow(QMainWindow):
             (folder / "result.txt").write_text(self.algorithm_panel.summary.toPlainText() + "\n")
         self.log(f"Burst saved: {folder}")
 
+    def _settings_data(self) -> dict:
+        """The settings as saved. Demo mode saves the rectangle it started with, not
+        the one set on simulated frames."""
+        data = settings_to_dict(self.settings)
+        if self.demo_mode:
+            data["mat"].update(self._kept_roi)
+        return data
+
     def save_settings(self) -> None:
-        save_json(SETTINGS_PATH, settings_to_dict(self.settings))
+        save_json(SETTINGS_PATH, self._settings_data())
         self.log(f"Settings saved to {SETTINGS_PATH}")
 
     def reset_settings(self) -> None:
@@ -1821,7 +1867,8 @@ class MainWindow(QMainWindow):
         kept (the link holds the serial object); every editor is pointed at the new
         settings, or its edits would go to an object nothing reads any more."""
         old = self.settings
-        self.settings = AppSettings(camera=old.camera, serial=old.serial)
+        # The mat settings (rectangle, line nudge) are not shown in that panel: kept.
+        self.settings = AppSettings(camera=old.camera, serial=old.serial, mat=old.mat)
         self.params_panel.reload(self.settings)
         self._refresh_routine()
         self._refresh_presets()
@@ -1888,11 +1935,11 @@ class MainWindow(QMainWindow):
     def _autosave(self) -> None:
         self._save_timer.stop()
         try:
-            save_json(SETTINGS_PATH, settings_to_dict(self.settings))
+            save_json(SETTINGS_PATH, self._settings_data())
         except (OSError, StorageError) as exc:
-            self.log(f"Could not save the pick routine: {exc}", "ERROR")
+            self.log(f"Could not save the settings: {exc}", "ERROR")
             return
-        self.log(f"Pick routine saved to {SETTINGS_PATH}")
+        self.log(f"Pick routine and mat settings saved to {SETTINGS_PATH}")
 
     # ---------------------------------------------------------------- arduino
     def _serial(self, fn, on_done, what: str, quiet: bool = False, on_fail=None) -> None:
@@ -1924,7 +1971,7 @@ class MainWindow(QMainWindow):
         self.arduino_panel.select_port(port)
         self.settings.serial.port = None if port == SIMULATED_PORT else port
 
-        ready = self.cal is not None and not self.cal.missing_steps
+        ready = self.mat_fit is not None and self.mat_fit.valid
         state = StatusState.CALIBRATED if ready else StatusState.UNCALIBRATED
 
         def work():
@@ -1993,17 +2040,15 @@ class MainWindow(QMainWindow):
         if frame is None:
             return
         image = frame.image
-        cal = self.cal
-        same_size = cal is not None and (cal.image_width, cal.image_height) == image.shape[1::-1]
-        if same_size and self.camera_panel.show_calibration.isChecked():
-            image = calib.draw_calibration_overlay(image, cal)
-        if (
-            self.last_analysis is not None
-            and cal is not None
-            and cal.homography is not None
-            and self.camera_panel.show_detection.isChecked()
-        ):
-            image = draw_detection_overlay(image, self.last_analysis, cal)
+        height, width = image.shape[:2]
+        roi = self._roi(width, height)
+        now = time.monotonic()
+        if (roi is not None or self._mat_searched) and now - self._mat_fit_at >= MAT_REFIT_S:
+            # A few milliseconds, twice a second: cheap enough for the GUI thread.
+            self._mat_fit_at = now
+            self.mat_fit = md.find_mat(image, roi, self.settings.calibration)
+            self._update_mat_status()
+        image = self._live_overlay(image, roi)
         self.live_view.set_image(image)
         self._update_steadiness(frame)
         if self.docks[0].isVisible():
@@ -2052,30 +2097,7 @@ class MainWindow(QMainWindow):
         else:
             self._pill(self.arduino_pill, "Arduino: not connected", GREY)
 
-        cal = self.cal
-        self.ack_button.hide()
-        problems = []
-        if cal is not None and g is not None and g.info is not None and not g.error:
-            problems = cal.compatibility_problems(g.info.width, g.info.height, self.camera_index)
-            res_ok = (g.info.width, g.info.height) == (cal.image_width, cal.image_height)
-            if problems and res_ok and not self.demo_mode:
-                self.ack_button.show()
-        if cal is None:
-            self._pill(self.cal_pill, "Calibration: none", GREY)
-        elif not cal.valid:
-            self._pill(self.cal_pill, "Calibration: INVALID", RED)
-        elif problems:
-            self._pill(self.cal_pill, "Calibration: does not match camera", RED)
-        elif cal.missing_steps:
-            self._pill(self.cal_pill, "Calibration: incomplete", AMBER)
-        else:
-            sim = " (SIM)" if cal.simulated else ""
-            self._pill(self.cal_pill, f"Calibration: READY{sim}", GREEN)
-        if problems:
-            self.warning_label.setText("\n".join(f"⚠ {p}" for p in problems))
-
-        ready = cal is not None and cal.valid and not problems and not cal.missing_steps
-        self.tabs.setTabText(0, "1  Calibration ✓" if ready else "1  Calibration")
+        self._update_mat_status()
         connected = self.link.connected
         self.limp_button.setEnabled(connected)
         for servo, _title, moves in JOG_MOVES:  # a motor can be moved once it is powered
@@ -2097,19 +2119,60 @@ class MainWindow(QMainWindow):
             f"Rotate camera 90°  (now {self.settings.camera.rotate_deg}°)"
         )
 
-        ok, todo = "✓", "✗"
-        self.step_labels["board"].setText(
-            f"{ok} RMS {cal.reprojection_rms_px:.2f} px"
-            if cal is not None and cal.valid
-            else f"{todo} " + ("; ".join(cal.problems)[:80] if cal else "not calibrated")
+    def _update_mat_status(self) -> None:
+        """The Mat pill, the Setup tab's tick and the mat lines of the Setup tab."""
+        fit = self.mat_fit if self._camera_running() else None
+        total = len(mat.MARKERS_MM)
+        if fit is None:
+            self._pill(self.mat_pill, "Mat: not set", GREY)
+            status, shade = "✗ not looked for yet: press Find mat", MUTED
+        elif fit.valid:
+            n = len(fit.marker_corners_px)
+            self._pill(self.mat_pill, f"Mat: found {n}/{total}", GREEN)
+            status = f"✓ mat found: {n}/{total} markers, {fit.px_per_mat_mm:.1f} px/mm"
+            shade = GREEN
+        else:
+            self._pill(self.mat_pill, "Mat: not found", RED)
+            status, shade = "✗ " + (fit.problems[0] if fit.problems else "mat not found"), RED
+        self.mat_status.setText(status)
+        self.mat_status.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {shade};")
+        ms = self.settings.mat
+        self.roi_label.setText(
+            f"Rectangle: x {ms.roi_x0}-{ms.roi_x1}, y {ms.roi_y0}-{ms.roi_y1} of a "
+            f"{ms.roi_image_width}x{ms.roi_image_height} picture. Only this part is analysed."
+            if self._has_roi()
+            else "Rectangle: none. A detection searches the whole picture."
         )
-        swatch = cal.swatch if cal else None
-        self.step_labels["swatch"].setText(
-            f"{ok} L* {swatch.stats.lab_median[0]:.1f}" if swatch else f"{todo} not selected"
-        )
-        ref = cal.backdrop_reference if cal else None
-        self.step_labels["backdrop"].setText(
-            f"{ok} L* {ref.lab_median[0]:.1f}" if ref else f"{todo} not captured"
+        self.tabs.setTabText(0, "1  Setup ✓" if fit is not None and fit.valid else "1  Setup")
+
+    def _live_overlay(self, image: np.ndarray, roi: md.Roi | None) -> np.ndarray:
+        """The live picture with the mat drawn on it: everything outside the rectangle
+        dimmed, the rectangle, the mat's outline, the 80 mm line and the pass line, and
+        the last detection's spear and tip."""
+        show_mat = self.camera_panel.show_calibration.isChecked()
+        size = image.shape[1::-1]
+        last = self.last_mat if self.camera_panel.show_detection.isChecked() else None
+        if last is not None and (last.fit.image_width, last.fit.image_height) != size:
+            last = None  # measured on another picture size
+        fit = last.fit if last is not None else (self.mat_fit if show_mat else None)
+        if fit is not None and (fit.image_width, fit.image_height) != size:
+            fit = None
+        out = image
+        if show_mat and roi is not None:
+            x0, y0, x1, y1 = roi
+            out = cv2.convertScaleAbs(image, alpha=0.45)
+            out[y0:y1, x0:x1] = image[y0:y1, x0:x1]
+        if fit is None:
+            if show_mat and roi is not None:
+                cv2.rectangle(out, (roi[0], roi[1]), (roi[2] - 1, roi[3] - 1), (0, 220, 255), 2)
+            return out
+        return md.draw_mat_overlay(
+            out,
+            fit,
+            last,
+            roi if show_mat else None,
+            self.settings.decision.pass_line_mm,
+            self.settings.mat.line_offset_mm,
         )
 
     @staticmethod
@@ -2131,9 +2194,6 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-_EMPTY_CAL = calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
-
-
 class _ArmFailed:
     """The swing out of the camera's view before measuring failed or was stopped."""
 
@@ -2148,11 +2208,24 @@ class _NotSteady:
         self.waited_s = waited_s
 
 
-def _outcome(v) -> str:
+def _outcome(v, decision: Decision) -> str:
     """What happened to a spear the arm did not pick."""
     if not v.spear_found:
         return "no spear"
-    return "valid, not picked" if v.harvest else "rejected"
+    if decision is Decision.ELIGIBLE:
+        return "valid, not picked"
+    return "unsure, not picked" if decision is Decision.UNKNOWN else "rejected"
+
+
+def _colour_text(colour: ColorEstimate) -> str:
+    """Two lines for the result panel: what the colour is, and what that means."""
+    if colour.color is ColorClass.BLACK:
+        return "Colour: black\n✓ black"
+    if colour.color is ColorClass.NON_BLACK:
+        name = f" ({colour.name})" if colour.name else ""
+        return f"Colour: not black{name}\n✗ only black is picked"
+    nearest = f" (nearest: {colour.name})" if colour.name else ""
+    return f"Colour: unsure{nearest}\n✗ could not tell if it is black"
 
 
 def load_settings() -> AppSettings:

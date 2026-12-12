@@ -1,5 +1,6 @@
-"""GUI tests: offscreen Qt, SIMULATED frames, no camera. Each test runs in a temp
-directory so the real calibration file and logs are never read or written."""
+"""GUI tests: offscreen Qt, SIMULATED frames of the calibration mat, no camera. Each
+test runs in a temp directory so the real settings file and logs are never read or
+written."""
 
 import os
 import time
@@ -44,23 +45,50 @@ def make_window(demo=True):
 
 
 def connected_demo_window():
+    """Demo window showing the default scene: a black 82.5 mm spear on the mat."""
     w = make_window()
     w.connect_camera(None)
     assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
     return w
 
 
+def show_scene(w, name):
+    """Switch the SIMULATED camera's scene and wait until its frames are arriving."""
+    start = w.grabber.latest().index if w.grabber.latest() is not None else 0
+    w.camera_panel.scene.setCurrentText(name)
+    assert w.grabber.source.name == f"SIMULATED: {name}"
+    # The frame being read during the switch may still be the old scene: wait for two.
+    assert wait(lambda: w.grabber.latest() is not None and w.grabber.latest().index >= start + 2)
+
+
+def find_mat(w):
+    """Press Find mat and wait until the mat is found and the rectangle is set."""
+    w.find_mat_button.click()
+    assert wait(lambda: not w.busy and w.mat_fit is not None and w.mat_fit.valid and w._has_roi())
+
+
+def mat_window(scene=None):
+    """Demo window with the mat found and the rectangle set around it."""
+    w = connected_demo_window()
+    if scene is not None:
+        show_scene(w, scene)
+    find_mat(w)
+    return w
+
+
+def detected(w):
+    """Run a detection that may not move the arm and wait for its result."""
+    w.detect(allow_pick=False)
+    assert wait(lambda: not w.busy and w.last_analysis is not None)
+    return w.last_analysis
+
+
 def test_demo_full_workflow(tmp_path):
     w = connected_demo_window()
     try:
-        w.calibrate()
-        assert wait(lambda: not w.busy) and w.cal.valid
-        w.capture_backdrop()
-        assert wait(lambda: not w.busy) and w.cal.backdrop_reference is not None
-        w.use_demo_calibration()  # adds the swatch (the dialog needs a mouse)
-        assert wait(lambda: not w.busy) and w.cal.missing_steps == []
-        assert "READY" in w.cal_pill.text()
-        wait(lambda: False, 0.2)
+        assert "not set" in w.mat_pill.text()
+        find_mat(w)
+        assert wait(lambda: "found 6/6" in w.mat_pill.text())
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert w.last_analysis.decision.decision is Decision.ELIGIBLE
@@ -72,28 +100,37 @@ def test_demo_full_workflow(tmp_path):
 
 
 def test_reanalyze_uses_new_parameters():
-    w = connected_demo_window()
+    w = mat_window()
     try:
-        w.use_demo_calibration()
-        assert wait(lambda: not w.busy)
-        wait(lambda: False, 0.2)
-        w.detect()
-        assert wait(lambda: not w.busy and w.last_analysis is not None)
-        assert w.last_analysis.decision.decision is Decision.ELIGIBLE
-        w.settings.decision.threshold_mm = 95.0  # as if edited in the Parameters panel
+        assert detected(w).decision.decision is Decision.ELIGIBLE
+        w.settings.decision.pass_line_mm = 95.0  # as if edited in the Parameters panel
         w.reanalyze()
         assert wait(lambda: not w.busy and w.decision_label.text() == "REJECT")
     finally:
         w.close()
 
 
-def test_detect_without_calibration_is_unknown():
+def test_detect_with_no_mat_in_the_picture_is_unknown():
     w = connected_demo_window()
     try:
-        w.camera_panel.scene.setCurrentText("dark-healthy-long")
-        w.detect()
-        assert wait(lambda: not w.busy and w.last_analysis is not None)
-        assert w.last_analysis.decision.decision is Decision.UNKNOWN
+        show_scene(w, "no-mat")
+        a = detected(w)
+        assert a.decision.decision is Decision.UNKNOWN
+        assert "calibration mat not found" in w.reason_label.text()
+        assert "Height: –" in w.height_label.text()
+    finally:
+        w.close()
+
+
+def test_detect_without_a_rectangle_searches_the_whole_picture_and_warns_in_the_log():
+    w = connected_demo_window()
+    try:
+        assert not w._has_roi()
+        a = detected(w)
+        assert a.decision.decision is Decision.ELIGIBLE  # still measured
+        assert w.last_mat.roi is None
+        log = w.log_panel.toPlainText()
+        assert "No mat rectangle set" in log and "whole picture" in log
     finally:
         w.close()
 
@@ -178,15 +215,12 @@ def test_debug_panels_toggle_and_close_releases_camera():
 def test_arduino_receives_result_and_never_harvest():
     from me320_sensing.serial_link import SIMULATED_PORT
 
-    w = connected_demo_window()
+    w = mat_window()
     try:
         w.connect_arduino(SIMULATED_PORT)
         assert wait(lambda: w.link.connected and "SIMULATED" in w.arduino_pill.text())
         assert not w.arduino_panel.actuators_enabled.isChecked()  # OFF by default
         assert not w.arduino_panel.harvest.isEnabled()
-        w.use_demo_calibration()
-        assert wait(lambda: not w.busy)
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: w.link.lcd is not None and "ELIGIBLE" in w.link.lcd[1])
         assert w.last_analysis.decision.decision is Decision.ELIGIBLE
@@ -225,49 +259,78 @@ def test_arduino_unplug_shows_lost():
         w.close()
 
 
-def test_v2_board_swatch_is_sampled_without_a_drag_dialog(monkeypatch):
-    """On the v2 sheet the black square is printed at a known place: no box to drag."""
-    from me320_sensing import calibration as calib
-    from test_calibration_v2 import camera_view
+class _Dialog:
+    """Stands in for the Adjust rectangle dialog: the operator drags `box` (x, y, w, h).
+    Like the real one it only offers OK when the validation finds no problem."""
 
-    view = camera_view()
-    w = make_window(demo=False)
+    def __init__(self, box):
+        self.box, self.problems, self.roi = box, None, None
+
+    def __call__(self, _image, validate, _parent):
+        self.problems = validate(self.box)
+        self.roi = None if self.problems else self.box
+        return self
+
+    def exec(self):
+        return self.roi is not None
+
+
+def test_adjust_rectangle_accepts_a_rectangle_that_holds_the_mat(monkeypatch):
+    w = mat_window()
     try:
-        w.cal, w.cal_image = calib.calibrate_board(view, simulated=True), view
-        assert w.cal.valid and w.cal.board == "v2"
-
-        def no_dialog(*_args, **_kwargs):
-            raise AssertionError("the drag dialog must not open for a v2 board")
-
-        monkeypatch.setattr(ui, "SwatchDialog", no_dialog)
-        w.select_swatch()
-        assert w.cal.swatch is not None
-        assert w.cal.swatch.stats.lab_median[0] < 15
+        dialog = _Dialog((100, 200, 540, 780))
+        monkeypatch.setattr(ui, "RectangleDialog", dialog)
+        w.adjust_roi_button.click()
+        assert dialog.problems == []
+        ms = w.settings.mat
+        assert (ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1) == (100, 200, 640, 980)
+        assert (ms.roi_image_width, ms.roi_image_height) == (720, 1280)
+        assert "x 100-640, y 200-980" in w.roi_label.text()
+        assert detected(w).decision.decision is Decision.ELIGIBLE
+        assert w.last_mat.roi == (100, 200, 640, 980)
     finally:
         w.close()
 
 
-def test_swatch_step_refuses_a_calibration_from_a_different_image_size(monkeypatch, isolated):
-    """Seen 2026-11-26: an old saved 1280x720 calibration was applied to the rotated
-    720x1280 view, so the swatch dialog enforced the wrong board's rules."""
-    import numpy as np
-
-    from me320_sensing import calibration as calib
-
-    w = make_window(demo=False)
+def test_adjust_rectangle_refuses_a_rectangle_without_the_mat(monkeypatch):
+    w = mat_window()
     try:
-        w.cal = calib.BoardCalibration(True, (), (), 1280, 720, homography=np.eye(3))
-        w.cal_image = np.full((1280, 720, 3), 200, np.uint8)
-
-        def no_dialog(*_args, **_kwargs):
-            raise AssertionError("the swatch dialog must not open on a stale calibration")
-
-        monkeypatch.setattr(ui, "SwatchDialog", no_dialog)
-        w.select_swatch()
-        assert w.cal.swatch is None
-        assert any("Calibrate the board" in str(args) for args in isolated)
+        before = w._roi(720, 1280)
+        dialog = _Dialog((0, 1000, 720, 240))  # below the mat
+        monkeypatch.setattr(ui, "RectangleDialog", dialog)
+        w.adjust_roi_button.click()
+        assert dialog.problems and "not found" in dialog.problems[0]
+        assert w._roi(720, 1280) == before  # unchanged
     finally:
         w.close()
+
+
+def test_the_rectangle_dialog_offers_ok_only_when_the_mat_is_inside():
+    from PySide6.QtWidgets import QDialogButtonBox
+
+    from me320_sensing import mat_detection as md
+    from me320_sensing import mat_sim
+    from me320_sensing.ui_widgets import RectangleDialog
+
+    image = mat_sim.render_scene(None)
+
+    def validate(box):
+        x, y, w, h = box
+        fit = md.find_mat(image, (x, y, x + w, y + h))
+        return [] if fit.valid else list(fit.problems)
+
+    dialog = RectangleDialog(image, validate)
+    try:
+        ok = dialog.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        assert not ok.isEnabled() and dialog.roi is None  # nothing dragged yet
+        dialog.view.roi_selected.emit((0, 1000, 720, 240))
+        assert not ok.isEnabled() and dialog.roi is None
+        assert "Rejected" in dialog.status.text() and "not found" in dialog.status.text()
+        dialog.view.roi_selected.emit((100, 200, 540, 780))
+        assert ok.isEnabled() and dialog.roi == (100, 200, 540, 780)
+        assert "calibration mat" in dialog.findChildren(type(dialog.status))[0].text()
+    finally:
+        dialog.close()
 
 
 class _SidewaysCapture:
@@ -292,10 +355,7 @@ class _SidewaysCapture:
         pass
 
 
-def test_rotate_button_turns_the_live_picture_and_clears_the_calibration(monkeypatch):
-    import numpy as np
-
-    from me320_sensing import calibration as calib
+def test_rotate_button_turns_the_live_picture_and_clears_the_rectangle(monkeypatch):
     from me320_sensing import camera
 
     monkeypatch.setattr(camera.cv2, "VideoCapture", lambda _index, _backend: _SidewaysCapture())
@@ -305,12 +365,14 @@ def test_rotate_button_turns_the_live_picture_and_clears_the_calibration(monkeyp
         w.connect_camera(0)
         assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
         assert (w.grabber.info.width, w.grabber.info.height) == (1280, 720)
-        w.cal = calib.BoardCalibration(True, (), (), 1280, 720, homography=np.eye(3))
-        w.cal_image = np.zeros((720, 1280, 3), np.uint8)
+        w._set_roi((300, 100, 900, 600), 1280, 720)
+        assert w._roi(1280, 720) == (300, 100, 900, 600)
 
         w.rotate_camera_button.click()
         assert w.settings.camera.rotate_deg == 90
-        assert w.cal is None and w.cal_image is None  # made on the unrotated picture
+        assert not w._has_roi()  # it was set on the unrotated picture
+        assert "rectangle cleared" in w.log_panel.toPlainText()
+        assert "Rectangle: none" in w.roi_label.text()
         assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
         assert (w.grabber.info.width, w.grabber.info.height) == (720, 1280)
         assert wait(lambda: w.grabber.latest() is not None)
@@ -332,9 +394,9 @@ def test_rotate_button_is_off_for_the_simulated_camera():
     w = harvest_window()
     try:
         assert not w.rotate_camera_button.isEnabled()
-        w.rotate_camera()  # even called directly: the demo calibration assumes upright
+        w.rotate_camera()  # even called directly: the simulated camera is upright
         assert w.settings.camera.rotate_deg == 0
-        assert w.cal is not None
+        assert w._has_roi()
     finally:
         w.close()
 
@@ -342,11 +404,9 @@ def test_rotate_button_is_off_for_the_simulated_camera():
 # ------------------------------------------------ one-click detect and harvest
 
 
-def harvest_window():
-    """Demo window, calibrated, with the SIMULATED Arduino connected."""
-    w = connected_demo_window()
-    w.use_demo_calibration()
-    assert wait(lambda: not w.busy and w.cal is not None and w.cal.missing_steps == [])
+def harvest_window(scene=None):
+    """Demo window, mat found, with the SIMULATED Arduino connected."""
+    w = mat_window(scene)
     w.connect_arduino(ui.SIMULATED_PORT)
     # Connected AND the status refresh has run: the motor buttons are only enabled by it.
     assert wait(lambda: w.link.connected and w.limp_button.isEnabled())
@@ -378,13 +438,13 @@ def moves_of(w):
     return [m[:2] for m in firmware_of(w).moves]
 
 
-def test_calibration_is_never_loaded_or_saved_automatically(tmp_path):
+def test_an_old_board_calibration_file_is_never_loaded_or_touched(tmp_path):
     saved = tmp_path / "calibration_data" / "board_calibration.json"
     saved.parent.mkdir()
     saved.write_text("{}")  # a stale file from an earlier session
     w = make_window(demo=False)
     try:
-        assert w.cal is None  # not loaded at start-up
+        assert w.mat_fit is None and "not set" in w.mat_pill.text()  # nothing at start-up
         assert saved.read_text() == "{}"
     finally:
         w.close()
@@ -393,13 +453,11 @@ def test_calibration_is_never_loaded_or_saved_automatically(tmp_path):
 def test_detect_lights_leds_and_shows_height_and_colour():
     w = harvest_window()
     try:
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert wait(lambda: firmware_of(w).leds == ("G", "G"))
-        assert "92" in w.height_label.text() and "over 80" in w.height_label.text()
-        assert "BLACK" in w.color_label.text()
+        assert "82.5" in w.height_label.text() and "✓ taller than 80" in w.height_label.text()
+        assert "Colour: black" in w.color_label.text()
         assert firmware_of(w).moves == []  # harvesting was not enabled
     finally:
         w.close()
@@ -410,8 +468,7 @@ def test_short_spear_lights_red_and_is_not_harvested():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("black-short")
-        wait(lambda: False, 0.2)
+        show_scene(w, "black-77.5")
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert wait(lambda: firmware_of(w).leds == ("R", "G"))
@@ -430,8 +487,6 @@ def test_one_click_harvests_a_valid_spear_and_returns_to_the_wait_pose():
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
         assert firmware_of(w).servo == START_POSE  # start pose on enabling
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
         assert firmware_of(w).leds == ("G", "G")
@@ -448,8 +503,6 @@ def test_clicking_the_run_tab_detect_button_harvests_a_valid_spear():
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
         w.tabs.setCurrentWidget(w.run_tab)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect_button.click()
         assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
         assert moves_of(w) == CLEAR_VIEW + PICK
@@ -460,8 +513,6 @@ def test_clicking_the_run_tab_detect_button_harvests_a_valid_spear():
 def test_reanalysing_a_burst_never_moves_the_arm():
     w = harvest_window()
     try:
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         w.harvest_enabled.setChecked(True)
@@ -507,15 +558,13 @@ def test_a_run_times_and_saves_a_harvested_spear_and_resets_for_the_next(tmp_pat
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.start_run()
         assert w.run.active and not w.start_run_button.isEnabled()
         w.detect()
         assert wait(lambda: len(w.run.records) == 1 and not w.picking)
         rec = w.run.records[0]
         assert rec.outcome == "harvested" and rec.colour == "BLACK"
-        assert 85 < rec.height_mm < 100 and rec.pick_s is not None
+        assert 82 < rec.height_mm < 83 and rec.pick_s is not None
         # Screen is ready for the next spear; the collected one is in the table.
         assert w.decision_label.text() == "READY"
         assert w.last_analysis is None
@@ -536,14 +585,13 @@ def test_a_rejected_spear_is_recorded_and_stays_on_screen():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("black-short")
-        wait(lambda: False, 0.2)
+        show_scene(w, "black-77.5")
         w.start_run()
         w.detect()
         assert wait(lambda: len(w.run.records) == 1)
         assert w.run.records[0].outcome == "rejected"
         assert w.run.records[0].height_ok is False
-        assert "not over 80" in w.height_label.text()
+        assert "✗ not taller than 80" in w.height_label.text()
     finally:
         w.close()
 
@@ -551,8 +599,6 @@ def test_a_rejected_spear_is_recorded_and_stays_on_screen():
 def test_detections_outside_a_run_are_not_saved_as_a_run(tmp_path):
     w = harvest_window()
     try:
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert w.run is None and _run_files(tmp_path) == []
@@ -582,19 +628,19 @@ def test_main_screen_has_three_tabs_and_an_always_on_camera_view():
     try:
         names = [w.tabs.tabText(i) for i in range(w.tabs.count())]
         assert len(names) == 3
-        assert "Calibration" in names[0] and "Testing" in names[1] and "Run" in names[2]
+        assert "Setup" in names[0] and "Testing" in names[1] and "Run" in names[2]
         assert not w._debug_visible()
         assert wait(lambda: w.live_view._image is not None, 3.0)  # no debug panels needed
     finally:
         w.close()
 
 
-def test_calibration_tab_shows_a_tick_once_all_steps_are_done():
+def test_setup_tab_shows_a_tick_once_the_mat_is_found():
     w = connected_demo_window()
     try:
         assert "✓" not in w.tabs.tabText(0)
-        w.use_demo_calibration()
-        assert wait(lambda: not w.busy and "✓" in w.tabs.tabText(0))
+        find_mat(w)
+        assert wait(lambda: "✓" in w.tabs.tabText(0))
     finally:
         w.close()
 
@@ -604,14 +650,12 @@ def test_testing_tab_detect_never_moves_the_arm():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.test_button.click()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert wait(lambda: firmware_of(w).leds == ("G", "G"))
         wait(lambda: False, 0.3)
         assert firmware_of(w).moves == []
-        assert "92" in w.height_label.text()
+        assert "82.5" in w.height_label.text()
     finally:
         w.close()
 
@@ -884,8 +928,6 @@ def test_an_unsteady_camera_blocks_judging_leds_and_picking(monkeypatch):
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         _never_still(w, monkeypatch)
         w.start_run()
         w.detect()
@@ -907,8 +949,6 @@ def test_the_override_lets_an_unsteady_camera_judge_and_pick_with_a_warning(monk
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         _never_still(w, monkeypatch)
         w.steady_override.setChecked(True)
         w.start_run()
@@ -961,8 +1001,6 @@ def test_the_arm_swings_out_of_view_before_the_measurement(monkeypatch):
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         seen = {}
         still = w.grabber.wait_until_still
 
@@ -994,8 +1032,7 @@ def test_testing_moves_and_a_second_detect_are_blocked_during_the_cycle(monkeypa
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("black-short")
-        wait(lambda: False, 0.2)
+        show_scene(w, "black-77.5")
         w.detect()
         assert w.picking
         w.move_to("BUNCH", 90)  # Testing tab: refused while the arm may move
@@ -1014,8 +1051,6 @@ def test_pick_angles_can_be_changed_live_for_the_next_pick():
         form = w.params_panel.forms["Harvest (arm)"]
         form._editors["swing_shake_back_deg"].setValue(155)
         form._editors["swing_rest_deg"].setValue(3)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
         expected = [("SWING", 3)] + PICK
@@ -1032,8 +1067,6 @@ def test_detections_that_may_not_move_the_arm_send_no_servo_command(how):
         if how != "arm not enabled":
             w.harvest_enabled.setChecked(True)
             assert wait(lambda: firmware_of(w).servo == START_POSE)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         if how == "detect only":
             w.test_button.click()
         elif how == "space on testing tab":
@@ -1060,8 +1093,6 @@ def test_a_stop_during_the_swing_out_of_view_means_no_measurement_and_no_pick(
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.start_run()
         fw = firmware_of(w)
         handle = fw.handle_line
@@ -1097,8 +1128,6 @@ def test_a_failed_pick_is_recorded_and_nothing_more_is_sent(monkeypatch, isolate
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.start_run()
         fw = firmware_of(w)
         handle = fw.handle_line
@@ -1227,8 +1256,6 @@ def test_a_routine_edit_applies_to_the_next_pick_and_is_saved(tmp_path):
         # The Parameters form shows the same value.
         form = w.params_panel.forms["Harvest (arm)"]
         assert form._editors["swing_shake_back_deg"].value() == 155
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.detect()
         assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
         expected = CLEAR_VIEW + PICK
@@ -1548,8 +1575,6 @@ def test_led_test_is_refused_without_the_arduino_or_while_the_arm_is_busy():
 def test_leds_go_off_while_a_new_spear_is_measured(monkeypatch):
     w = harvest_window()
     try:
-        w._set_demo_scene("dark-healthy-long")
-        wait(lambda: False, 0.2)
         w.test_button.click()
         assert wait(lambda: not w.busy and firmware_of(w).leds == ("G", "G"))
         sent = _leds_sent(monkeypatch, w)
@@ -1593,5 +1618,567 @@ def test_detect_button_says_whether_it_picks():
         assert "out of the camera's view" in w.detect_button.toolTip()
         w.harvest_enabled.setChecked(True)
         assert w.detect_button.text().replace("&&", "&") == "DETECT & PICK  (Space)"
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ calibration mat (2026-12-12)
+
+
+def test_the_scene_picker_lists_the_mat_scenes_and_starts_on_a_pickable_spear():
+    from me320_sensing import mat_sim
+
+    w = connected_demo_window()
+    try:
+        names = [w.camera_panel.scene.itemText(i) for i in range(w.camera_panel.scene.count())]
+        assert names == list(mat_sim.DEMO_SCENES)
+        for name in ("black-80", "black-77.5", "yellow-90", "pink-90", "empty-mat", "no-mat"):
+            assert name in names
+        assert w.camera_panel.scene.currentText() == "black-82.5"
+        assert w.grabber.info.simulated and "SIMULATED" in w.camera_pill.text()
+        assert (w.grabber.info.width, w.grabber.info.height) == (720, 1280)
+    finally:
+        w.close()
+
+
+def test_demo_frames_are_stamped_and_differ_a_little_from_frame_to_frame():
+    import numpy as np
+
+    from me320_sensing import mat_sim
+
+    a, b = mat_sim.demo_frame("black-82.5", 0), mat_sim.demo_frame("black-82.5", 1)
+    assert a.shape == (1280, 720, 3) and a.dtype == np.uint8
+    diff = np.abs(a[:1200].astype(int) - b[:1200].astype(int))
+    assert 0 < diff.mean() < 4  # sensor noise, not a different picture
+    plain = mat_sim.render_scene(82.5, "black", seed=0)
+    assert np.array_equal(a[:1200], plain[:1200])  # the picture itself is untouched
+    band = a[1245:1275]
+    assert (band.max(axis=2) < 10).mean() > 0.5  # the stamp's black band...
+    assert (band[..., 2] > 200).any()  # ...with bright writing on it
+    assert np.array_equal(a[1240:], b[1240:])  # the stamp carries no noise
+
+
+def test_find_mat_sets_the_rectangle_around_the_mat_and_reports_it():
+    w = connected_demo_window()
+    try:
+        assert "not looked for" in w.mat_status.text()
+        assert "Rectangle: none" in w.roi_label.text()
+        find_mat(w)
+        assert wait(lambda: w.mat_status.text() == "✓ mat found: 6/6 markers, 5.6 px/mm")
+        ms = w.settings.mat
+        roi = (ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1)
+        outline = w.mat_fit.outline_px
+        assert roi[0] < outline[:, 0].min() and outline[:, 0].max() < roi[2]
+        assert roi[1] < outline[:, 1].min() and outline[:, 1].max() < roi[3]
+        assert roi[2] - roi[0] < 0.8 * 720  # around the mat, not the whole picture
+        assert (ms.roi_image_width, ms.roi_image_height) == (720, 1280)
+        assert "Mat found: 6/6 markers" in w.log_panel.toPlainText()
+    finally:
+        w.close()
+
+
+def test_find_mat_says_why_when_there_is_no_mat():
+    w = connected_demo_window()
+    try:
+        show_scene(w, "no-mat")
+        w.find_mat_button.click()
+        assert wait(lambda: not w.busy and w.mat_fit is not None)
+        assert not w.mat_fit.valid and not w._has_roi()
+        assert w.mat_status.text().startswith("✗ calibration mat not found: 0 of its 6 markers")
+        assert w.mat_pill.text() == "Mat: not found"
+        assert "✓" not in w.tabs.tabText(0)
+        assert "Mat not found" in w.log_panel.toPlainText()
+    finally:
+        w.close()
+
+
+def test_the_mat_pill_follows_the_live_picture():
+    w = connected_demo_window()
+    try:
+        assert w.mat_pill.text() == "Mat: not set"
+        find_mat(w)
+        assert wait(lambda: w.mat_pill.text() == "Mat: found 6/6")
+        show_scene(w, "no-mat")  # the mat is taken away: noticed without pressing anything
+        assert wait(lambda: w.mat_pill.text() == "Mat: not found", 5.0)
+        assert "✓" not in w.tabs.tabText(0)
+        show_scene(w, "black-80")
+        assert wait(lambda: w.mat_pill.text() == "Mat: found 6/6", 5.0)
+        w.disconnect_camera()
+        assert w.mat_pill.text() == "Mat: not set"
+    finally:
+        w.close()
+
+
+def test_reset_rectangle_forgets_it():
+    w = mat_window()
+    try:
+        w.reset_roi_button.click()
+        assert not w._has_roi() and w._roi(720, 1280) is None
+        assert "Rectangle: none" in w.roi_label.text()
+        assert w.mat_pill.text() == "Mat: not set"
+        assert detected(w).decision.decision is Decision.ELIGIBLE  # whole picture
+        assert w.last_mat.roi is None
+    finally:
+        w.close()
+
+
+def _photo(tmp_path, name="mat.png", size=None, **scene):
+    """A SIMULATED picture saved to disk, to load as a real camera picture would be."""
+    import cv2
+
+    from me320_sensing import mat_sim
+
+    frame = mat_sim.render_scene(scene.pop("height_mm", 82.5), scene.pop("colour", "black"))
+    if size is not None:
+        frame = cv2.resize(frame, size)
+    path = tmp_path / name
+    cv2.imwrite(str(path), frame)
+    return str(path)
+
+
+def _photo_window(path, settings=None):
+    w = ui.MainWindow(settings or AppSettings(), demo_mode=False)
+    w.show()
+    w.load_image(path)
+    assert wait(lambda: w.grabber is not None and w.grabber.latest() is not None)
+    return w
+
+
+def test_the_rectangle_survives_a_restart_with_the_same_picture_size(tmp_path):
+    import json
+
+    path = _photo(tmp_path)
+    w = _photo_window(path)
+    try:
+        find_mat(w)
+        roi = w._roi(720, 1280)
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)  # saved by itself
+        data = json.loads(saved.read_text())["mat"]
+        assert (data["roi_x0"], data["roi_y0"], data["roi_x1"], data["roi_y1"]) == roi
+        assert (data["roi_image_width"], data["roi_image_height"]) == (720, 1280)
+    finally:
+        w.close()
+    w = _photo_window(path, ui.load_settings())  # the next session
+    try:
+        assert w._roi(720, 1280) == roi
+        assert wait(lambda: w.mat_pill.text() == "Mat: found 6/6", 5.0)  # without Find mat
+        assert detected(w).decision.decision is Decision.ELIGIBLE
+        assert w.last_mat.roi == roi
+    finally:
+        w.close()
+
+
+def test_the_rectangle_is_dropped_when_the_picture_size_changes(tmp_path):
+    w = _photo_window(_photo(tmp_path))
+    try:
+        find_mat(w)
+        w.load_image(_photo(tmp_path, "small.png", size=(540, 960)))
+        assert not w._has_roi()
+        assert "Mat rectangle dropped" in w.log_panel.toPlainText()
+        assert w.mat_pill.text() == "Mat: not set"
+    finally:
+        w.close()
+
+
+def test_a_loaded_picture_is_measured_on_the_mat(tmp_path):
+    w = _photo_window(_photo(tmp_path, height_mm=90.0, colour="green"))
+    try:
+        find_mat(w)
+        a = detected(w)
+        assert a.decision.decision is Decision.REJECT
+        assert 89 < a.height.height_mm < 91
+        assert "not black (green)" in w.color_label.text()
+    finally:
+        w.close()
+
+
+def test_a_simulated_rectangle_is_not_saved_over_the_real_one(tmp_path):
+    import json
+
+    real = AppSettings()
+    ms = real.mat
+    ms.roi_x0, ms.roi_y0, ms.roi_x1, ms.roi_y1 = 10, 20, 300, 400
+    ms.roi_image_width, ms.roi_image_height = 720, 1280  # as set on the real camera
+    w = ui.MainWindow(real, demo_mode=True)
+    w.show()
+    try:
+        assert not w._has_roi()  # the real rectangle is not used on simulated frames
+        w.connect_camera(None)
+        assert wait(lambda: w.grabber is not None and w.grabber.running and not w.busy)
+        find_mat(w)
+        w.line_nudge_box.setValue(1.0)  # this one is a real setting: saved
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)
+        data = json.loads(saved.read_text())["mat"]
+        assert data["line_offset_mm"] == 1.0
+        assert (data["roi_x0"], data["roi_y0"], data["roi_x1"], data["roi_y1"]) == (
+            10,
+            20,
+            300,
+            400,
+        )
+    finally:
+        w.close()
+
+
+def _decoy_frame():
+    """The default scene with a second copy of mat marker 20 below the mat."""
+    import numpy as np
+
+    from me320_sensing import mat_detection as md
+    from me320_sensing import mat_sim
+
+    frame = mat_sim.render_scene(82.5, "black")
+    quad = md.find_mat(frame).marker_corners_px[20]
+    x0, y0 = np.floor(quad.min(axis=0)).astype(int) - 6
+    x1, y1 = np.ceil(quad.max(axis=0)).astype(int) + 6
+    patch = frame[y0:y1, x0:x1].copy()
+    frame[1000 : 1000 + patch.shape[0], 420 : 420 + patch.shape[1]] = patch
+    return frame
+
+
+def test_a_detection_ignores_a_decoy_outside_the_rectangle():
+    w = mat_window()
+    try:
+        decoy = _decoy_frame()
+        start = w.grabber.latest().index
+        w.grabber.source.set_generator(lambda _i: decoy.copy(), "SIMULATED: decoy")
+        assert wait(lambda: w.grabber.latest().index >= start + 2)
+        a = detected(w)
+        assert a.decision.decision is Decision.ELIGIBLE and 82 < a.height.height_mm < 83
+        w.reset_roi_button.click()  # without the rectangle the decoy spoils the fit
+        w.last_analysis = None
+        a = detected(w)
+        assert a.decision.decision is Decision.UNKNOWN
+        assert "seen more than once" in w.reason_label.text()
+    finally:
+        w.close()
+
+
+def test_the_line_nudge_changes_the_reported_height_and_is_saved(tmp_path):
+    import json
+
+    w = mat_window()
+    try:
+        box = w.line_nudge_box
+        assert (box.minimum(), box.maximum(), box.singleStep()) == (-5.0, 5.0, 0.25)
+        before = detected(w).height.height_mm
+        box.setValue(2.5)  # the line 2.5 mat mm lower: 2.5 / 1.25 = 2 spear mm taller
+        assert w.settings.mat.line_offset_mm == 2.5
+        w.last_analysis = None
+        after = detected(w).height.height_mm
+        assert after - before == pytest.approx(2.0, abs=0.1)
+        assert "84.5" in w.height_label.text()
+        box.setValue(-3.75)  # 3 spear mm shorter than at first: 79.5, under the line
+        w.last_analysis = None
+        assert detected(w).decision.decision is Decision.REJECT
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)
+        assert json.loads(saved.read_text())["mat"]["line_offset_mm"] == -3.75
+        box.setValue(9.0)
+        assert box.value() == 5.0 and w.settings.mat.line_offset_mm == 5.0  # clamped
+    finally:
+        w.close()
+
+
+def test_mat_magnification_is_zero_or_a_real_value_and_is_used(tmp_path):
+    import json
+
+    w = mat_window()
+    try:
+        box = w.magnification_box
+        assert box.value() == 0.0 and (box.minimum(), box.maximum()) == (0.0, 2.2)
+        box.stepUp()  # from "measured" straight to the smallest real value
+        assert box.value() == 0.9 and w.settings.mat.mat_magnification == 0.9
+        box.setValue(0.4)  # nothing between 0 and 0.9
+        assert box.value() == 0.0 and w.settings.mat.mat_magnification == 0.0
+        box.setValue(1.25)
+        assert w.settings.mat.mat_magnification == 1.25
+        detected(w)
+        assert w.last_mat.magnification == 1.25  # the fixed value, not the measured one
+        saved = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: saved.exists(), 3.0)
+        assert json.loads(saved.read_text())["mat"]["mat_magnification"] == 1.25
+    finally:
+        w.close()
+
+
+def test_resetting_the_parameters_keeps_the_mat_settings():
+    w = mat_window()
+    try:
+        w.line_nudge_box.setValue(1.5)
+        roi = w._roi(720, 1280)
+        w.reset_settings()
+        assert w.settings.mat.line_offset_mm == 1.5 and w._roi(720, 1280) == roi
+        w.line_nudge_box.setValue(2.0)  # the box still edits the live settings
+        assert w.settings.mat.line_offset_mm == 2.0
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("scene", ["no-mat", "empty-mat", "black-82.5"])
+@pytest.mark.parametrize("rectangle", [True, False])
+def test_the_live_overlay_and_the_algorithm_panel_cope_with_every_scene(scene, rectangle):
+    w = mat_window() if rectangle else connected_demo_window()
+    try:
+        w.toggle_debug(True)
+        assert w.camera_panel.show_calibration.text() == "Mat overlay"
+        assert w.camera_panel.show_calibration.isChecked()
+        show_scene(w, scene)
+        if not rectangle:
+            w.find_mat_button.click()  # may fail: the live view then says so
+            assert wait(lambda: not w.busy and w.mat_fit is not None)
+        a = detected(w)
+        seen = w.grabber.latest().index
+        assert wait(lambda: w.grabber.latest().index > seen + 3)  # several redraws
+        assert w.live_view._image is not None and w.camera_panel.view._image is not None
+        panel = w.algorithm_panel
+        text = panel.summary.toPlainText()
+        assert panel.overlay._image is not None
+        if scene == "no-mat":
+            assert a.decision.decision is Decision.UNKNOWN
+            assert "mat        NOT FOUND" in text
+            assert panel.frames.rowCount() == 0 and panel.rectified._image is None
+        elif scene == "empty-mat":
+            assert a.decision.decision is Decision.UNKNOWN and a.height is None
+            assert "mat        6/6 markers" in text
+            assert panel.frames.rowCount() == 5
+            assert panel.frames.item(0, 0).text().startswith("no: ")
+            assert panel.rectified._image is not None and panel.mask._image is not None
+        else:
+            assert "height     82." in text and "magnif.    1.25" in text
+            assert "boxes L*   black" in text
+            assert panel.frames.rowCount() == 5 and panel.frames.item(0, 0).text() == "yes"
+            assert float(panel.frames.item(0, 4).text()) == pytest.approx(1.25, abs=0.03)
+            assert panel.rectified._image is not None and panel.mask._image is not None
+        for box in (w.camera_panel.show_calibration, w.camera_panel.show_detection):
+            box.setChecked(not box.isChecked())  # every combination of the two overlays
+            seen = w.grabber.latest().index
+            assert wait(lambda s=seen: w.grabber.latest().index > s + 2)
+            assert w.live_view._image is not None
+    finally:
+        w.close()
+
+
+def test_the_live_view_dims_everything_outside_the_rectangle():
+    import numpy as np
+
+    w = mat_window("empty-mat")
+    try:
+        frame = w.grabber.latest().image
+        x0, y0, x1, y1 = w._roi(720, 1280)
+        shown = w._live_overlay(frame, w._roi(720, 1280))
+        assert shown is not frame and np.array_equal(frame, w.grabber.latest().image)
+        outside = np.ones(frame.shape[:2], bool)
+        outside[y0 - 2 : y1 + 2, x0 - 2 : x1 + 2] = False
+        outside[:80] = False  # the banner area is not judged
+        assert shown[outside].mean() < 0.6 * frame[outside].mean()
+        inside = (slice(y0 + 40, y0 + 60), slice(x0 + 40, x0 + 60))  # mat paper: untouched
+        assert np.array_equal(shown[inside], frame[inside])
+        w.camera_panel.show_calibration.setChecked(False)
+        assert w._live_overlay(frame, w._roi(720, 1280)) is frame  # nothing drawn
+    finally:
+        w.close()
+
+
+def test_setup_tab_explains_the_mat_and_nothing_is_cut_off():
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    w = make_window()
+    try:
+        w.tabs.setCurrentWidget(w.setup_tab)
+        wait(lambda: False, 0.1)
+        labels = " ".join(label.text() for label in w.setup_tab.findChildren(QLabel))
+        assert "80 mm line nudge" in labels
+        assert "Mat magnification (0 = measure from each spear)" in labels
+        assert "80 mm spear touches the line" in labels and "REJECT" in labels
+        assert "red height LED" in labels and "taller than 81.25 mm" in labels
+        buttons = {b.text() for b in w.setup_tab.findChildren(QPushButton)}
+        assert {"Find mat", "Adjust rectangle…", "Reset rectangle"} <= buttons
+        assert not any("board" in b.lower() or "swatch" in b.lower() for b in buttons)
+        for button in w.setup_tab.findChildren(QPushButton):
+            assert button.isVisible()
+            assert button.width() >= button.fontMetrics().horizontalAdvance(button.text())
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ the pass rule on screen and on the arm
+
+
+@pytest.mark.parametrize(
+    ("scene", "decision", "leds", "picked", "height_text"),
+    [
+        ("black-82.5", Decision.ELIGIBLE, ("G", "G"), True, "✓ taller than 80 mm"),
+        ("black-100", Decision.ELIGIBLE, ("G", "G"), True, "✓ taller than 80 mm"),
+        ("black-80", Decision.REJECT, ("R", "G"), False, "✗ not taller than 80 mm"),
+        ("black-77.5", Decision.REJECT, ("R", "G"), False, "✗ not taller than 80 mm"),
+        ("black-60", Decision.REJECT, ("R", "G"), False, "✗ not taller than 80 mm"),
+    ],
+)
+def test_black_spears_are_picked_only_above_the_pass_line(
+    scene, decision, leds, picked, height_text
+):
+    w = harvest_window(scene)
+    try:
+        arm_on(w)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        rec = w.run.records[0]
+        assert firmware_of(w).leds == leds
+        assert rec.height_ok is (leds[0] == "G") and rec.color_ok is True
+        assert rec.height_mm == pytest.approx(float(scene.split("-")[1]), abs=0.5)
+        if picked:
+            assert rec.outcome == "harvested"
+            assert moves_of(w) == CLEAR_VIEW + PICK
+        else:
+            assert w.last_analysis.decision.decision is decision
+            assert rec.outcome == "rejected"
+            assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]  # the gripper never moves
+            assert w.decision_label.text() == "REJECT"
+            assert height_text in w.height_label.text()
+            assert f"{rec.height_mm:.1f}" in w.height_label.text()  # the measured value
+            assert w.reason_label.text().startswith("Not picked: not taller than 80 mm")
+            assert "Not picked: not taller than 80 mm" in w.log_panel.toPlainText()
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("colour", ["yellow", "white", "green", "blue", "pink"])
+def test_a_spear_of_any_other_colour_is_never_picked(colour):
+    w = harvest_window(f"{colour}-90")
+    try:
+        arm_on(w)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        assert firmware_of(w).leds == ("G", "R")  # tall enough, but not black
+        assert w.last_analysis.decision.decision is Decision.REJECT
+        assert w.run.records[0].outcome == "rejected"
+        assert w.run.records[0].colour == "NON_BLACK"
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]
+        assert f"Colour: not black ({colour})" in w.color_label.text()
+        assert "✓ taller than 80 mm" in w.height_label.text()
+        assert w.reason_label.text() == f"Not picked: not black ({colour})"
+    finally:
+        w.close()
+
+
+def test_an_unknown_colour_is_not_picked_and_the_arm_returns_to_wait():
+    w = harvest_window("black-90-box-hidden")  # the mat's black box is covered
+    try:
+        arm_on(w)
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        assert w.last_analysis.decision.decision is Decision.UNKNOWN
+        assert w.decision_label.text() == "UNKNOWN"
+        assert firmware_of(w).leds == ("G", "R")  # the colour LED is green for black only
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]  # back to wait, no pick
+        assert firmware_of(w).servo == START_POSE
+        assert w.run.records[0].outcome == "unsure, not picked"
+        assert w.reason_label.text() == "Not picked: colour uncertain"
+        assert "Colour: unsure" in w.color_label.text()
+        assert "black box" in w.warning_label.text()  # why the colour could not be told
+        assert "Not picked: colour uncertain" in w.log_panel.toPlainText()
+    finally:
+        w.close()
+
+
+def test_an_uncertain_height_is_not_picked_even_with_both_leds_green():
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.settings.decision.max_mat_uncertainty_mm = 0.05  # stricter than any measurement
+        w.start_run()
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        assert w.last_analysis.decision.decision is Decision.UNKNOWN
+        assert firmware_of(w).leds == ("G", "G")  # the LEDs show the best estimate
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]
+        assert w.run.records[0].outcome == "unsure, not picked"
+        assert "too uncertain to tell 80 from 82.5" in w.reason_label.text()
+        assert w.reason_label.text().startswith("Not picked: ")
+    finally:
+        w.close()
+
+
+def test_the_result_panel_has_no_slot_position_line():
+    w = mat_window()
+    try:
+        detected(w)
+        assert not hasattr(w, "align_label")
+        shown = " ".join(
+            label.text()
+            for label in (w.height_label, w.color_label, w.reason_label, w.warning_label)
+        )
+        assert "Position" not in shown and "slot" not in shown
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ STOP ARM during a pause
+
+
+def test_stop_arm_in_a_pause_of_the_pick_sends_no_later_move(isolated):
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.settings.harvest.settle_after_close_s = 5.0  # the pause after the jaws close
+        w.start_run()
+        w.detect()
+        assert wait(lambda: moves_of(w) == CLEAR_VIEW + PICK[:4])  # closed: now pausing
+        w.stop_button.click()
+        assert wait(lambda: not w.picking, 3.0)  # at once, not after the 5 s pause
+        wait(lambda: False, 0.4)
+        assert moves_of(w) == CLEAR_VIEW + PICK[:4]  # nothing after the stop
+        assert w.run.records[0].outcome == "pick failed"
+        assert any("stopped by the operator" in str(args) for args in isolated)
+        # A later cycle is not ended by that old STOP.
+        w.settings.harvest.settle_after_close_s = 0.0
+        w.detect()
+        assert wait(lambda: len(firmware_of(w).moves) == 15 and not w.picking)
+        assert moves_of(w)[5:] == CLEAR_VIEW + PICK
+    finally:
+        w.close()
+
+
+def test_stop_arm_in_the_pause_after_the_swing_out_of_view_ends_the_cycle(isolated):
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.settings.harvest.settle_after_swing_s = 5.0
+        w.start_run()
+        w.detect()
+        assert wait(lambda: moves_of(w) == CLEAR_VIEW)
+        w.stop_button.click()
+        assert wait(lambda: not w.picking and not w.busy, 3.0)
+        wait(lambda: False, 0.4)
+        assert moves_of(w) == CLEAR_VIEW  # no pick, and no swing back either
+        assert w.last_analysis is None and w.run.records == []
+        assert w.decision_label.text() == "NOT JUDGED"
+        assert any("stopped by the operator" in str(args) for args in isolated)
+    finally:
+        w.close()
+
+
+def test_stop_arm_before_the_swing_back_keeps_the_arm_where_it_is(monkeypatch, isolated):
+    w = harvest_window("black-77.5")  # rejected: the cycle ends with a swing back to wait
+    try:
+        arm_on(w)
+        still = w.grabber.wait_until_still
+
+        def stop_while_measuring(*args, **kwargs):
+            w._arm_stop.set()  # as STOP ARM does, while the spear is being measured
+            return still(*args, **kwargs)
+
+        monkeypatch.setattr(w.grabber, "wait_until_still", stop_while_measuring)
+        w.detect()
+        assert wait(lambda: not w.picking and not w.busy)
+        wait(lambda: False, 0.3)
+        assert moves_of(w) == CLEAR_VIEW
+        assert any("stopped by the operator" in str(args) for args in isolated)
     finally:
         w.close()

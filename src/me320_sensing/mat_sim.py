@@ -148,15 +148,18 @@ def _spear_outline_mm(x_mm: float, tip_y: float, k: float, width_scale: float) -
 
 @lru_cache(maxsize=8)
 def _static_canvas(
-    clutter: bool, hide_markers: tuple[int, ...], cover_black_box: bool
+    clutter: bool, hide_markers: tuple[int, ...], cover_black_box: bool, show_mat: bool = True
 ) -> np.ndarray:
-    """The world without a spear: surroundings, then the mat on top."""
+    """The world without a spear: surroundings, then the mat on top (`show_mat=False`:
+    the surroundings alone, as when the mat is not in the picture)."""
     ppm = _CANVAS_PX_PER_MM
     width = int(round((_CANVAS_X_MM[1] - _CANVAS_X_MM[0]) * ppm))
     height = int(round((_CANVAS_Y_MM[1] - _CANVAS_Y_MM[0]) * ppm))
     canvas = np.full((height, width, 3), _BACKGROUND_BGR, np.uint8)
     if clutter:
         _paint_clutter(canvas)
+    if not show_mat:
+        return canvas
     sheet = mat.render_mat(ppm)
     x0, y0 = (int(round(v + 0.5)) for v in _canvas_xy(0.0, 0.0))  # index of the first pixel
     canvas[y0 : y0 + sheet.shape[0], x0 : x0 + sheet.shape[1]] = sheet
@@ -223,10 +226,11 @@ def render_clean(
     cover_black_box: bool = False,
     width_scale: float = 1.0,
     size: tuple[int, int] = FRAME_SIZE,
+    show_mat: bool = True,
 ) -> np.ndarray:
     """One noise-free frame as float32 BGR (0..255, not yet clipped). `height_mm=None`
-    leaves the mat empty."""
-    canvas = _static_canvas(clutter, tuple(sorted(hide_markers)), cover_black_box).copy()
+    leaves the mat empty; `show_mat=False` leaves the mat out of the picture."""
+    canvas = _static_canvas(clutter, tuple(sorted(hide_markers)), cover_black_box, show_mat).copy()
     if height_mm is not None:
         k = magnification
         outline = _spear_outline_mm(x_mm, tip_y_mm(height_mm, k), k, width_scale)
@@ -331,3 +335,54 @@ def render_burst(
 def truth(height_mm: float | None = 85.0, x_mm: float = 40.0, magnification: float = 1.25) -> Truth:
     tip = None if height_mm is None else tip_y_mm(height_mm, magnification)
     return Truth(true_homography(), height_mm, magnification, x_mm, tip)
+
+
+# ------------------------------------------------------------ demo scenes
+
+# Demo mode's scene picker (and the GUI tests' camera): name -> render_clean options.
+# Each is the mat in the cluttered frame; "no-mat" is the clutter alone.
+DEMO_SCENES: dict[str, dict] = {
+    "black-82.5": {"height_mm": 82.5, "colour": "black"},
+    "black-80": {"height_mm": 80.0, "colour": "black"},
+    "black-77.5": {"height_mm": 77.5, "colour": "black"},
+    "black-100": {"height_mm": 100.0, "colour": "black"},
+    "black-60": {"height_mm": 60.0, "colour": "black"},
+    "yellow-90": {"height_mm": 90.0, "colour": "yellow"},
+    "white-90": {"height_mm": 90.0, "colour": "white"},
+    "green-90": {"height_mm": 90.0, "colour": "green"},
+    "blue-90": {"height_mm": 90.0, "colour": "blue"},
+    "pink-90": {"height_mm": 90.0, "colour": "pink"},
+    "black-90-box-hidden": {"height_mm": 90.0, "colour": "black", "cover_black_box": True},
+    "empty-mat": {"height_mm": None},
+    "no-mat": {"height_mm": None, "show_mat": False},
+}
+DEMO_DEFAULT_SCENE = "black-82.5"
+_DEMO_NOISE_FRAMES = 6  # distinct noisy frames per scene, shown in turn
+
+
+def stamp_simulated(frame: np.ndarray, text: str = "SIMULATED") -> np.ndarray:
+    """Write `text` across the bottom of `frame` (in place), below the mat, so a saved
+    demo picture can never be taken for a real one."""
+    h = frame.shape[0]
+    cv2.rectangle(frame, (0, h - 40), (frame.shape[1], h), (0, 0, 0), -1)
+    cv2.putText(
+        frame, text, (12, h - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 230, 255), 2, cv2.LINE_AA
+    )
+    return frame
+
+
+@lru_cache(maxsize=4)
+def _demo_frames(scene: str) -> tuple[np.ndarray, ...]:
+    clean = render_clean(**DEMO_SCENES[scene])
+    frames = tuple(add_noise(clean, 2.0, seed) for seed in range(_DEMO_NOISE_FRAMES))
+    for frame in frames:
+        stamp_simulated(frame, f"SIMULATED: {scene}")
+        frame.setflags(write=False)
+    return frames
+
+
+def demo_frame(scene: str, index: int = 0) -> np.ndarray:
+    """Frame `index` of a demo scene: the same picture with a little fresh noise in
+    each frame, stamped SIMULATED."""
+    frames = _demo_frames(scene)
+    return frames[index % len(frames)].copy()

@@ -292,3 +292,29 @@ def test_led_test_lights_red_green_blue_then_off():
     assert leds == ["R,R", "G,G", "B,B", "OFF,OFF"]
     assert pauses == [0.6, 0.6, 0.6]
     assert firmware.leds == ("OFF", "OFF")
+
+
+# ------------------------------------------------ STOP during a pause (2026-12-12)
+
+
+def test_a_stop_during_a_pause_of_the_pick_sends_no_later_move():
+    """The firmware has nothing to stop while the laptop is pausing between two moves,
+    so the pick itself must give up: every later move stays unsent."""
+    link, firmware = enabled_link()
+    stop = {"pressed": False}
+
+    def pause(_seconds):
+        if len(firmware.moves) == 4:  # the pause after the gripper closes
+            stop["pressed"] = True
+
+    with pytest.raises(LinkError, match="stopped by the operator"):
+        run_pick(link, HarvestSettings(), sleep=pause, stopped=lambda: stop["pressed"])
+    assert len(firmware.moves) == 4
+
+
+@pytest.mark.parametrize("routine", [clear_view, return_to_wait])
+def test_a_stop_before_the_swing_keeps_the_arm_where_it_is(routine):
+    link, firmware = enabled_link()
+    with pytest.raises(LinkError, match="stopped by the operator"):
+        routine(link, HarvestSettings(), sleep=lambda _s: None, stopped=lambda: True)
+    assert firmware.moves == []
