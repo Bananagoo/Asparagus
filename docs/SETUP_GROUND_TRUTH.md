@@ -58,23 +58,32 @@ Each pin driven HIGH one at a time with `arduino/led_test/led_test.ino`.
 Three MG995 servos on an external 5-6 V supply, ground shared with the Uno. Pins were
 verified on the robot on 2026-11-26 by moving one servo at a time: the range test
 sketch labels them the other way round (swing 12, gripper 11), which is wrong for
-this wiring. Angles are as reported by the team.
+this wiring.
+
+The swing and gripper angles below are the pick routine of **2026-12-12**, as reported
+by the team; **not yet re-verified by this software on the robot**. They replace the
+2026-11-26 angles (swing 0 / 98 / 180, gripper 10 / 172). Each angle is its own
+setting (Advanced → Parameters → Harvest (arm)); the setting name is given in brackets.
 
 ### Motor 1: swing, pin D11
 
 | Command | Position |
 | --- | --- |
-| 0 | **Rest / start.** Swung towards the camera |
-| 98 | Aligned with the asparagus (measured at one spear position) |
-| 180 | **Release.** Swung away from the camera, perpendicular to the rail |
+| 0 | **Rest.** Out of the camera's view; swung here before measuring (`swing_rest_deg`) |
+| 50 | **Release.** Where the spear is dropped (`swing_release_deg`) |
+| 100 | Pulled away from the spear after gripping (`swing_shake_out_deg`) |
+| 140 | **Start / wait.** Also in front of the spear (`swing_wait_deg`, `swing_approach_deg`) |
+| 150 | Swung back after pulling away: shakes a stuck spear loose (`swing_shake_back_deg`) |
+| 163 | Advanced onto the spear (`swing_spear_deg`) |
 
 ### Motor 2: gripper, pin D12
 
 | Command | Position |
 | --- | --- |
-| 10 | Fully open |
-| 172 | Closed on a 9 mm spear (tested grip) |
-| 180 | Fully closed (not used: stalls against a spear) |
+| 120 | Open, ready to grip (`grip_open_deg`) |
+| 140 | Open to drop the spear; left here after a pick (`grip_release_deg`) |
+| 170 | **Start.** Closed; also closed on the spear (`grip_start_deg`, `grip_closed_deg`) |
+| 180 | Fully closed (not used: stalls against a spear; reported 2026-11-26) |
 
 ### Motor 3: buncher, pin D10 (added 2026-12-02, not yet tested)
 
@@ -86,15 +95,33 @@ from the Testing tab; the firmware powers it up at 0.
 | 0 | Rest (placeholder) |
 | 90 | Bunch (placeholder) |
 
-### Pick sequence
+### Detect and pick (2026-12-12)
 
-From rest (swing 0, gripper open at 10):
+Start / wait pose: swing 140, gripper 170 (closed), buncher 0. Ticking **Arm enabled**
+powers each limp motor straight into this pose (a motor already powered stays where it
+is). The operator aligns the robot and presses detect on the Run tab.
 
-1. Swing to 98 (at the spear).
-2. Close the gripper to 172.
-3. Swing to 180 (away from the camera).
-4. Open the gripper to 10 (release).
-5. Swing back to 0 (rest).
+1. Swing to 0, out of the camera's view. The gripper does not move.
+2. Measure (the image must be still first), light the LEDs, decide.
+3. Not picked: swing back to 140 (wait).
+
+   Picked:
+
+   1. Swing to 140 (in front of the spear).
+   2. Open the gripper to 120.
+   3. Swing to 163 (onto the spear).
+   4. Close the gripper to 170.
+   5. Swing to 100 (pull away).
+   6. Swing to 150 (swing back: shakes a stuck spear loose).
+   7. Swing to 50 (release position).
+   8. Open the gripper to 140 (drop the spear).
+   9. Swing to 140 (wait for the next spear).
+
+   It ends at swing 140, gripper 140: the gripper is left at 140 on purpose, as the next
+   pick opens it to 120 anyway.
+
+If the swing out of view fails or is stopped (STOP ARM), nothing is measured or picked
+and the arm stays where it is.
 
 ## Spear and camera
 
@@ -107,5 +134,5 @@ From rest (swing 0, gripper open at 10):
 
 ## Not yet recorded
 
-- Whether 98 (aligned) is the same for every spear position along the rail.
+- Whether 163 (onto the spear) is the same for every spear position along the rail.
 - LED resistor values, and where the common leg is connected.

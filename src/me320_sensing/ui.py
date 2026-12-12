@@ -64,7 +64,7 @@ from me320_sensing.detection import (
     capture_backdrop_reference,
     draw_detection_overlay,
 )
-from me320_sensing.harvest import alignment, run_pick, verdict
+from me320_sensing.harvest import alignment, clear_view, return_to_wait, run_pick, verdict
 from me320_sensing.models import Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
@@ -109,6 +109,7 @@ JOG_MOVES = (
         "Swing",
         (
             ("swing_rest_deg", "Rest"),
+            ("swing_wait_deg", "Wait"),
             ("swing_spear_deg", "At spear"),
             ("swing_release_deg", "Release"),
         ),
@@ -190,8 +191,10 @@ class MainWindow(QMainWindow):
         self.last_frames: list[np.ndarray] = []
         self.last_analysis: SpearAnalysis | None = None
         self.busy = False
-        self.picking = False  # a pick sequence is moving the arm
-        self._pick_allowed = True  # False for a Testing-tab detection
+        self.picking = False  # the arm may be moving: other arm actions are refused
+        # True while a detection owns the arm: it swung out of view to measure, and must
+        # end with a pick or a return to the wait pose.
+        self._arm_cycle = False
         self.run: RunSession | None = None  # the current (or last) timed run
         self._reported_error: str | None = None
         self._tasks: set[_Task] = set()
@@ -234,8 +237,10 @@ class MainWindow(QMainWindow):
         top.addStretch()
         self.harvest_enabled = QCheckBox("Arm enabled")
         self.harvest_enabled.setToolTip(
-            "Powers the servos: any motor that is not already powered jumps to rest now, "
-            "and DETECT + HARVEST picks valid spears. Always off when the app starts."
+            "Powers the servos: a limp motor jumps to the start pose now (swing at its "
+            "wait angle, gripper closed, buncher at rest); a motor already powered stays "
+            "where it is. DETECT + HARVEST then swings out of view, measures, and picks "
+            "valid spears. Always off when the app starts."
         )
         self.harvest_enabled.setStyleSheet("font-size: 16px; font-weight: 600;")
         self.harvest_enabled.setChecked(False)  # never remembered: OFF at every start
@@ -657,7 +662,7 @@ class MainWindow(QMainWindow):
         self.log_panel.log(message, level)
         self.statusBar().showMessage(message, 8000)
 
-    def _run(self, fn, on_done, what: str) -> None:
+    def _run(self, fn, on_done, what: str, on_fail=None) -> None:
         if self.busy:
             self.log(f"Busy — ignored: {what}", "WARN")
             return
@@ -674,7 +679,13 @@ class MainWindow(QMainWindow):
             self._update_status()
 
         task.signals.done.connect(lambda r: finish(on_done, r))
-        task.signals.failed.connect(lambda msg: finish(lambda m: self._fail(what, m), msg))
+
+        def failed(message: str) -> None:
+            self._fail(what, message)
+            if on_fail:
+                on_fail()
+
+        task.signals.failed.connect(lambda msg: finish(failed, msg))
         self.pool.start(task)
 
     def _fail(self, what: str, message: str) -> None:
@@ -938,13 +949,23 @@ class MainWindow(QMainWindow):
             return
         if self.busy or not self._require_camera():
             return
-        grabber, s = self.grabber, self.settings
+        grabber, s, link = self.grabber, self.settings, self.link
         override = self.steady_override.isChecked()
         cal = self.cal or calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
         index = self._cal_camera_index()
+        # Only a Run-tab detection with the arm enabled moves the arm; any other
+        # detection sends no servo command at all.
+        move = allow_pick and self.harvest_enabled.isChecked() and link.connected
         t0 = time.perf_counter()
 
         def work():
+            nonlocal t0
+            if move:
+                try:
+                    clear_view(link, s.harvest)
+                except Exception as exc:  # refused, stopped or timed out: do not measure
+                    return _ArmFailed(f"{type(exc).__name__}: {exc}")
+                t0 = time.perf_counter()  # timings below are for the measurement alone
             det = s.detection
             still, waited = grabber.wait_until_still(
                 det.still_max_motion, det.still_timeout_s, det.still_frames
@@ -958,9 +979,12 @@ class MainWindow(QMainWindow):
             a = analyze_burst(frames, cal, s.detection, s.color, s.decision, index)
             return frames, a, waited, (t_captured - t0) * 1000, (time.perf_counter() - t0) * 1000
 
-        self._pick_allowed = allow_pick
+        self._arm_cycle = move
+        if move:
+            self.picking = True  # from the first swing until the arm is back at wait
+            self.log("Swinging the arm out of the camera's view to measure.")
         self.decision_label.setText("…")
-        self._run(work, self._show_detection, "Detect")
+        self._run(work, self._show_detection, "Detect", on_fail=self._end_arm_cycle)
 
     def reanalyze(self) -> None:
         if not self.last_frames:
@@ -980,8 +1004,12 @@ class MainWindow(QMainWindow):
         self._run(work, lambda r: self._show_detection(r, act=False), "Re-analyse")
 
     def _show_detection(self, result, act: bool = True) -> None:
+        if isinstance(result, _ArmFailed):
+            self._show_arm_failed(result)
+            return
         if isinstance(result, _NotSteady):
             self._show_not_steady(result)
+            self._end_arm_cycle()
             return
         frames, a, waited, capture_ms, total_ms = result
         self.last_frames, self.last_analysis = frames, a
@@ -1034,6 +1062,7 @@ class MainWindow(QMainWindow):
             self._report_and_pick(a, v, run)
         else:
             self._record(run, a, v, _outcome(v))
+            self._end_arm_cycle()
 
     def _show_not_steady(self, result: _NotSteady) -> None:
         """Nothing was judged: no LEDs, no pick, nothing recorded."""
@@ -1052,25 +1081,34 @@ class MainWindow(QMainWindow):
         self.log(f"Not steady after {result.waited_s:.1f} s: detection refused.", "WARN")
 
     def _report_and_pick(self, a: SpearAnalysis, v, run: RunSession | None = None) -> None:
-        """LEDs first, then (only if harvesting is enabled and both are green) the pick."""
+        """LEDs first, then, if this detection swung the arm out of view: the pick when
+        both are green, else back to the wait pose."""
         d, link, hs = a.decision, self.link, self.settings.harvest
-        pick = v.harvest and self.harvest_enabled.isChecked() and self._pick_allowed
+        cycle = self._arm_cycle and self.harvest_enabled.isChecked()
+        self._arm_cycle = False
+        pick = v.harvest and cycle
         h = a.height.height_mm if a.height else None
         if not pick:
             self._record(run, a, v, _outcome(v))
 
         def work():
             link.set_leds(v.top_led, v.bottom_led)
-            seconds = run_pick(link, hs) if pick else None
+            seconds = None
+            if pick:
+                seconds = run_pick(link, hs)  # the recorded pick time: the pick alone
+            elif cycle:
+                return_to_wait(link, hs)
             link.send_result(h, d.color, d.decision, d.confidence)  # LCD report only
             return seconds
 
         def done(seconds) -> None:
             self.picking = False
             if seconds is not None:
-                self.log(f"Pick finished in {seconds:.2f} s; arm back at rest.")
+                self.log(f"Pick finished in {seconds:.2f} s; arm back at the wait pose.")
                 self._record(run, a, v, "harvested", seconds)
                 self._ready_for_next()
+            elif cycle:
+                self.log("Not picked: arm back at the wait pose.")
 
         def failed() -> None:
             self.picking = False
@@ -1078,11 +1116,41 @@ class MainWindow(QMainWindow):
                 self._record(run, a, v, "pick failed")
 
         if pick:
-            self.picking = True
             self.log("Both LEDs green: harvesting.")
         elif v.harvest:
             self.log("Valid spear, arm not moved (Testing detect, or the arm is not enabled).")
-        self._serial(work, done, "Harvest" if pick else "Send result", on_fail=failed)
+        if not cycle:
+            self.picking = False  # e.g. Arm enabled was unticked while measuring
+        what = "Harvest" if pick else ("Return to wait" if cycle else "Send result")
+        self._serial(work, done, what, on_fail=failed)
+
+    def _end_arm_cycle(self) -> None:
+        """Nothing will be picked: swing back to the wait pose if this detection had
+        swung the arm out of view."""
+        if not self._arm_cycle:
+            return
+        self._arm_cycle = False
+        link, hs = self.link, self.settings.harvest
+        if not (link.connected and self.harvest_enabled.isChecked()):
+            self.picking = False
+            return
+
+        def finished(*_args) -> None:
+            self.picking = False
+
+        self._serial(lambda: return_to_wait(link, hs), finished, "Return to wait", on_fail=finished)
+
+    def _show_arm_failed(self, result: _ArmFailed) -> None:
+        """The swing out of view failed or was stopped: nothing measured, nothing picked,
+        and the arm is left where it is."""
+        self._arm_cycle = False
+        self.picking = False
+        self.decision_label.setText("NOT JUDGED")
+        self.decision_label.setStyleSheet(f"font-size: 54px; font-weight: 700; color: {AMBER};")
+        self.warning_label.setText(
+            "⚠ The arm did not swing out of the view, so nothing was measured or picked."
+        )
+        self._fail("Clear the view", result.message)
 
     # ---------------------------------------------------------------- runs
     def start_run(self) -> None:
@@ -1194,17 +1262,31 @@ class MainWindow(QMainWindow):
                 )
                 revert()
             return
+        link, hs = self.link, self.settings.harvest
+        start = {"SWING": hs.swing_wait_deg, "GRIP": hs.grip_start_deg, "BUNCH": hs.bunch_rest_deg}
         if on:
-            self.log("Enabling harvesting: motors not already powered jump to rest.", "WARN")
+            self.log(
+                "Enabling harvesting: a limp motor jumps to the start pose (swing "
+                f"{start['SWING']}, gripper {start['GRIP']}, buncher {start['BUNCH']}); a "
+                "powered one stays where it is.",
+                "WARN",
+            )
+
+        def power_up():
+            # HOLD, not ENABLE: ENABLE would power the arm at swing 0 / gripper open.
+            for servo, angle in start.items():
+                if link.servo_angles[servo] is None:
+                    link.hold_servo(servo, angle)
 
         def done(_reply) -> None:
             self.log(
-                "Harvesting enabled: arm at rest." if on else "Harvesting disabled: servos limp."
+                "Harvesting enabled: arm in the start pose."
+                if on
+                else "Harvesting disabled: servos limp."
             )
 
-        self._serial(
-            lambda: self.link.enable_actuators(on), done, "Enable harvesting", on_fail=revert
-        )
+        work = power_up if on else (lambda: link.enable_actuators(False))
+        self._serial(work, done, "Enable harvesting", on_fail=revert)
 
     def jog(self, servo: str, field: str) -> None:
         """Move one servo to one of its preset positions (Testing tab)."""
@@ -1583,6 +1665,13 @@ class MainWindow(QMainWindow):
 
 
 _EMPTY_CAL = calib.BoardCalibration(False, ("not calibrated",), (), 0, 0)
+
+
+class _ArmFailed:
+    """The swing out of the camera's view before measuring failed or was stopped."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
 
 
 class _NotSteady:

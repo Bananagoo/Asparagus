@@ -164,9 +164,9 @@ Dependencies (see `pyproject.toml`): `opencv-contrib-python` (OpenCV with ArUco)
    - **Power on here** powers only that motor, holding the angle typed in the box. Type
      the angle the motor is sitting at so it stays still; any other angle makes it jump
      there at full speed.
-   - Once powered, use the presets (Swing: Rest / At spear / Release; Gripper: Open /
-     Close; Buncher: Rest / Bunch), a typed angle + **Go**, or the ±1° / ±5° / ±10°
-     nudge buttons.
+   - Once powered, use the presets (Swing: Rest / Wait / At spear / Release; Gripper:
+     Open / Close; Buncher: Rest / Bunch), a typed angle + **Go**, or the ±1° / ±5° /
+     ±10° nudge buttons.
    - **All motors off (limp)** lets every motor go limp again.
 5. The offline tests for all of this: `uv run pytest`.
 

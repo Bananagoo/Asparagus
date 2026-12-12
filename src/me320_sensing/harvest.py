@@ -70,16 +70,70 @@ class Step:
     what: str
 
 
-def pick_steps(hs: HarvestSettings) -> list[Step]:
-    """One pick, starting and ending at rest (swing at rest angle, gripper open)."""
-    swing, grip = hs.swing_ms_per_deg, hs.grip_ms_per_deg
+def clear_view_steps(hs: HarvestSettings) -> list[Step]:
+    """Before measuring: swing to rest so the arm is out of the camera's picture.
+
+    The settle gives the swing time to really get there (DONE can come early) before
+    the still-wait and the burst."""
     return [
-        Step("SWING", hs.swing_spear_deg, swing, hs.settle_after_swing_s, "swing to the spear"),
-        Step("GRIP", hs.grip_closed_deg, grip, hs.settle_after_close_s, "close the gripper"),
-        Step("SWING", hs.swing_release_deg, swing, hs.settle_after_swing_s, "swing to release"),
-        Step("GRIP", hs.grip_open_deg, grip, hs.settle_after_open_s, "open the gripper"),
-        Step("SWING", hs.swing_rest_deg, swing, 0.0, "return to rest"),
+        Step(
+            "SWING",
+            hs.swing_rest_deg,
+            hs.swing_ms_per_deg,
+            hs.settle_after_swing_s,
+            "swing out of the camera's view",
+        )
     ]
+
+
+def wait_pose_steps(hs: HarvestSettings) -> list[Step]:
+    """After a spear that is not picked: swing back to the wait pose."""
+    return [Step("SWING", hs.swing_wait_deg, hs.swing_ms_per_deg, 0.0, "back to the wait pose")]
+
+
+def pick_steps(hs: HarvestSettings) -> list[Step]:
+    """One pick (agreed 2026-12-12), from the swing at rest to the wait pose.
+
+    It ends with the gripper at the release angle, not closed: the next pick opens it.
+    """
+    swing, grip = hs.swing_ms_per_deg, hs.grip_ms_per_deg
+    after_swing, after_close, after_open = (
+        hs.settle_after_swing_s,
+        hs.settle_after_close_s,
+        hs.settle_after_open_s,
+    )
+    return [
+        Step("SWING", hs.swing_approach_deg, swing, after_swing, "in front of the spear"),
+        Step("GRIP", hs.grip_open_deg, grip, after_open, "open the gripper"),
+        Step("SWING", hs.swing_spear_deg, swing, after_swing, "onto the spear"),
+        Step("GRIP", hs.grip_closed_deg, grip, after_close, "close the gripper"),
+        Step("SWING", hs.swing_shake_out_deg, swing, after_swing, "pull away"),
+        Step("SWING", hs.swing_shake_back_deg, swing, after_swing, "swing back (shake loose)"),
+        Step("SWING", hs.swing_release_deg, swing, after_swing, "swing to release"),
+        Step("GRIP", hs.grip_release_deg, grip, after_open, "open: drop the spear"),
+        Step("SWING", hs.swing_wait_deg, swing, 0.0, "back to the wait pose"),
+    ]
+
+
+def run_steps(
+    link,
+    steps: list[Step],
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> float:
+    """Send `steps` through `link` (an ArduinoLink). Returns the seconds it took.
+
+    Each move waits for the firmware's DONE. A refused, stopped or unfinished move
+    raises LinkError and the remaining moves are not sent: the arm stays where it is.
+    """
+    t0 = time.perf_counter()
+    for step in steps:
+        if log:
+            log(f"Arm: {step.what} ({step.servo} -> {step.angle})")
+        link.move_servo(step.servo, step.angle, step.ms_per_deg)
+        if step.settle_s > 0:
+            sleep(step.settle_s)
+    return time.perf_counter() - t0
 
 
 def run_pick(
@@ -88,16 +142,25 @@ def run_pick(
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
 ) -> float:
-    """Run one pick through `link` (an ArduinoLink). Returns the seconds it took.
+    """Run one pick (see run_steps). Returns the seconds the pick took."""
+    return run_steps(link, pick_steps(hs), sleep, log)
 
-    Each move waits for the firmware's DONE. A refused, stopped or unfinished move
-    raises LinkError and the remaining moves are not sent: the arm stays where it is.
-    """
-    t0 = time.perf_counter()
-    for step in pick_steps(hs):
-        if log:
-            log(f"Pick: {step.what} ({step.servo} -> {step.angle})")
-        link.move_servo(step.servo, step.angle, step.ms_per_deg)
-        if step.settle_s > 0:
-            sleep(step.settle_s)
-    return time.perf_counter() - t0
+
+def clear_view(
+    link,
+    hs: HarvestSettings,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> float:
+    """Swing the arm out of the picture before measuring (see run_steps)."""
+    return run_steps(link, clear_view_steps(hs), sleep, log)
+
+
+def return_to_wait(
+    link,
+    hs: HarvestSettings,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] | None = None,
+) -> float:
+    """Swing back to the wait pose when the spear is not picked (see run_steps)."""
+    return run_steps(link, wait_pose_steps(hs), sleep, log)

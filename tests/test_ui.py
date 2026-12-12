@@ -348,12 +348,34 @@ def harvest_window():
     w.use_demo_calibration()
     assert wait(lambda: not w.busy and w.cal is not None and w.cal.missing_steps == [])
     w.connect_arduino(ui.SIMULATED_PORT)
-    assert wait(lambda: w.link.connected)
+    # Connected AND the status refresh has run: the motor buttons are only enabled by it.
+    assert wait(lambda: w.link.connected and w.limp_button.isEnabled())
     return w
 
 
 def firmware_of(w):
     return w.link._ser.firmware
+
+
+# The detect-and-pick cycle agreed on 2026-12-12: swing out of view, measure, then
+# either this pick or straight back to the wait pose.
+CLEAR_VIEW = [("SWING", 0)]
+PICK = [
+    ("SWING", 140),
+    ("GRIP", 120),
+    ("SWING", 163),
+    ("GRIP", 170),
+    ("SWING", 100),
+    ("SWING", 150),
+    ("SWING", 50),
+    ("GRIP", 140),
+    ("SWING", 140),
+]
+START_POSE = {"SWING": 140, "GRIP": 170, "BUNCH": 0}
+
+
+def moves_of(w):
+    return [m[:2] for m in firmware_of(w).moves]
 
 
 def test_calibration_is_never_loaded_or_saved_automatically(tmp_path):
@@ -393,25 +415,28 @@ def test_short_spear_lights_red_and_is_not_harvested():
         w.detect()
         assert wait(lambda: not w.busy and w.last_analysis is not None)
         assert wait(lambda: firmware_of(w).leds == ("R", "G"))
+        assert wait(lambda: not w.picking)
         wait(lambda: False, 0.3)
-        assert firmware_of(w).moves == []
+        # Out of the view to measure, then straight back to wait: the gripper never moves.
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]
+        assert firmware_of(w).servo == START_POSE
     finally:
         w.close()
 
 
-def test_one_click_harvests_a_valid_spear_and_returns_to_rest():
+def test_one_click_harvests_a_valid_spear_and_returns_to_the_wait_pose():
     w = harvest_window()
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: firmware_of(w).enabled)
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}  # at rest on enabling
+        assert firmware_of(w).servo == START_POSE  # start pose on enabling
         w._set_demo_scene("dark-healthy-long")
         wait(lambda: False, 0.2)
         w.detect()
-        assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
+        assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
         assert firmware_of(w).leds == ("G", "G")
-        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 0}
+        assert moves_of(w) == CLEAR_VIEW + PICK
+        assert firmware_of(w).servo == {"SWING": 140, "GRIP": 140, "BUNCH": 0}
     finally:
         w.close()
 
@@ -426,8 +451,8 @@ def test_clicking_the_run_tab_detect_button_harvests_a_valid_spear():
         w._set_demo_scene("dark-healthy-long")
         wait(lambda: False, 0.2)
         w.detect_button.click()
-        assert wait(lambda: len(firmware_of(w).moves) == 5 and not w.picking)
-        assert [m[:2] for m in firmware_of(w).moves][:2] == [("SWING", 98), ("GRIP", 172)]
+        assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
+        assert moves_of(w) == CLEAR_VIEW + PICK
     finally:
         w.close()
 
@@ -600,11 +625,21 @@ def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
         assert wait(lambda: w.jog_buttons["swing_spear_deg"].isEnabled())
         w.jog_buttons["swing_spear_deg"].click()
         assert wait(
-            lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 10, "BUNCH": 0} and not w.picking
+            lambda: (
+                firmware_of(w).servo == {"SWING": 163, "GRIP": 170, "BUNCH": 0} and not w.picking
+            )
+        )
+        w.jog_buttons["grip_open_deg"].click()
+        assert wait(
+            lambda: (
+                firmware_of(w).servo == {"SWING": 163, "GRIP": 120, "BUNCH": 0} and not w.picking
+            )
         )
         w.jog_buttons["grip_closed_deg"].click()
         assert wait(
-            lambda: firmware_of(w).servo == {"SWING": 98, "GRIP": 172, "BUNCH": 0} and not w.picking
+            lambda: (
+                firmware_of(w).servo == {"SWING": 163, "GRIP": 170, "BUNCH": 0} and not w.picking
+            )
         )
     finally:
         w.close()
@@ -619,7 +654,9 @@ def test_buncher_buttons_move_only_the_buncher_at_its_own_speed():
         w.settings.harvest.bunch_ms_per_deg = 7
         w.jog_buttons["bunch_closed_deg"].click()
         assert wait(
-            lambda: firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 90} and not w.picking
+            lambda: (
+                firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 90} and not w.picking
+            )
         )
         w.jog_buttons["bunch_rest_deg"].click()
         assert wait(lambda: firmware_of(w).servo["BUNCH"] == 0 and not w.picking)
@@ -665,7 +702,7 @@ def test_nudge_buttons_move_a_motor_a_few_degrees_from_where_it_is():
         for delta in (5, 1, 1, -5, 10, 10, -10):
             w.nudge_buttons[("BUNCH", delta)].click()
             assert wait(lambda: not w.picking)
-        assert firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 12}
+        assert firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 12}
         assert [m[:2] for m in firmware_of(w).moves] == [
             ("BUNCH", 5),
             ("BUNCH", 6),
@@ -685,17 +722,21 @@ def test_nudges_start_from_a_preset_and_stop_at_the_limits():
     try:
         w.harvest_enabled.setChecked(True)
         assert wait(lambda: w.nudge_buttons[("SWING", 5)].isEnabled())
-        w.jog_buttons["swing_release_deg"].click()  # 180
-        assert wait(lambda: firmware_of(w).servo["SWING"] == 180 and not w.picking)
+        w.jog_buttons["swing_spear_deg"].click()  # 163
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 163 and not w.picking)
         w.nudge_buttons[("SWING", -1)].click()
-        assert wait(lambda: firmware_of(w).servo["SWING"] == 179 and not w.picking)
-        w.nudge_buttons[("SWING", 5)].click()  # clamped to 180
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 162 and not w.picking)
+        w.nudge_buttons[("SWING", 10)].click()
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 172 and not w.picking)
+        w.nudge_buttons[("SWING", 10)].click()  # clamped to 180
         assert wait(lambda: firmware_of(w).servo["SWING"] == 180 and not w.picking)
         sent = len(firmware_of(w).moves)
         w.nudge_buttons[("SWING", 5)].click()  # already at the top: nothing sent
         wait(lambda: False, 0.3)
         assert len(firmware_of(w).moves) == sent
-        for expected in (5, 0):  # the gripper can go below its rest angle of 10
+        w.move_to("GRIP", 10)  # powered up closed at 170: bring it near the bottom first
+        assert wait(lambda: firmware_of(w).servo["GRIP"] == 10 and not w.picking)
+        for expected in (5, 0):  # the gripper can go below 10
             w.nudge_buttons[("GRIP", -5)].click()
             assert wait(lambda e=expected: firmware_of(w).servo["GRIP"] == e and not w.picking)
         sent = len(firmware_of(w).moves)
@@ -742,7 +783,8 @@ def test_enabling_the_arm_leaves_a_powered_motor_where_it_is():
         w.power_buttons["BUNCH"].click()
         assert wait(lambda: firmware_of(w).servo["BUNCH"] == 40)
         w.harvest_enabled.setChecked(True)
-        assert wait(lambda: firmware_of(w).servo == {"SWING": 0, "GRIP": 10, "BUNCH": 40})
+        assert wait(lambda: firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 40})
+        assert firmware_of(w).moves == []  # held, not moved: BUNCH stays at 40
         assert wait(lambda: w.go_buttons["SWING"].isEnabled())
         assert not w.power_buttons["SWING"].isEnabled()
         w.limp_button.click()
@@ -850,7 +892,10 @@ def test_an_unsteady_camera_blocks_judging_leds_and_picking(monkeypatch):
         assert wait(lambda: not w.busy and w.decision_label.text() == "NOT STEADY")
         wait(lambda: False, 0.3)
         assert w.last_analysis is None
-        assert firmware_of(w).leds == ("OFF", "OFF") and firmware_of(w).moves == []
+        assert wait(lambda: not w.picking)
+        assert firmware_of(w).leds == ("OFF", "OFF")
+        # Nothing judged, so nothing picked: out of the view and back to wait.
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]
         assert w.run.records == []
         assert "Override" in w.warning_label.text()
     finally:
@@ -870,7 +915,7 @@ def test_the_override_lets_an_unsteady_camera_judge_and_pick_with_a_warning(monk
         w.detect()
         assert wait(lambda: len(w.run.records) == 1 and not w.picking)
         assert w.run.records[0].outcome == "harvested"
-        assert len(firmware_of(w).moves) == 5
+        assert moves_of(w) == CLEAR_VIEW + PICK
     finally:
         w.close()
 
@@ -882,3 +927,203 @@ def test_steadiness_is_shown_live_and_the_override_starts_off():
         assert wait(lambda: "Steady" in w.steady_label.text(), 3.0)
     finally:
         w.close()
+
+
+# ------------------------------------------------ detect-and-pick cycle (2026-12-12)
+
+
+def test_ticking_arm_enabled_holds_the_start_pose_without_moving():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).servo == START_POSE)
+        assert firmware_of(w).moves == []  # HOLD only: no SERVO command
+        assert wait(lambda: w.link.servo_angles == START_POSE)
+        w.harvest_enabled.setChecked(False)  # unticking: every motor limp, as before
+        assert wait(lambda: firmware_of(w).servo == dict.fromkeys(START_POSE))
+    finally:
+        w.close()
+
+
+def test_the_start_pose_follows_its_settings():
+    w = harvest_window()
+    try:
+        w.settings.harvest.swing_wait_deg = 135
+        w.settings.harvest.grip_start_deg = 165
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).servo == {"SWING": 135, "GRIP": 165, "BUNCH": 0})
+    finally:
+        w.close()
+
+
+def test_the_arm_swings_out_of_view_before_the_measurement(monkeypatch):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        seen = {}
+        still = w.grabber.wait_until_still
+
+        def measuring(*args, **kwargs):
+            seen["moves at measure"] = moves_of(w)
+            seen["picking at measure"] = w.picking
+            return still(*args, **kwargs)
+
+        monkeypatch.setattr(w.grabber, "wait_until_still", measuring)
+        show = w._show_detection
+
+        def shown(result, act=True):
+            seen.setdefault("moves at result", moves_of(w))
+            show(result, act)
+
+        monkeypatch.setattr(w, "_show_detection", shown)
+        w.detect()
+        assert w.picking  # set before the swing, so nothing else can move the arm
+        assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
+        assert seen["moves at measure"] == CLEAR_VIEW
+        assert seen["picking at measure"] is True
+        assert seen["moves at result"] == CLEAR_VIEW
+    finally:
+        w.close()
+
+
+def test_testing_moves_and_a_second_detect_are_blocked_during_the_cycle(monkeypatch):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("black-short")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert w.picking
+        w.move_to("BUNCH", 90)  # Testing tab: refused while the arm may move
+        w.jog("GRIP", "grip_open_deg")
+        assert wait(lambda: not w.picking)
+        assert moves_of(w) == CLEAR_VIEW + [("SWING", 140)]
+    finally:
+        w.close()
+
+
+def test_pick_angles_can_be_changed_live_for_the_next_pick():
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        form = w.params_panel.forms["Harvest (arm)"]
+        form._editors["swing_shake_back_deg"].setValue(155)
+        form._editors["swing_rest_deg"].setValue(3)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
+        expected = [("SWING", 3)] + PICK
+        expected[6] = ("SWING", 155)
+        assert moves_of(w) == expected
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("how", ["detect only", "space on testing tab", "arm not enabled"])
+def test_detections_that_may_not_move_the_arm_send_no_servo_command(how):
+    w = harvest_window()
+    try:
+        if how != "arm not enabled":
+            w.harvest_enabled.setChecked(True)
+            assert wait(lambda: firmware_of(w).servo == START_POSE)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        if how == "detect only":
+            w.test_button.click()
+        elif how == "space on testing tab":
+            w.tabs.setCurrentIndex(1)
+            w._space_pressed()
+        else:
+            w.tabs.setCurrentWidget(w.run_tab)
+            w.detect_button.click()
+        assert wait(lambda: not w.busy and w.last_analysis is not None)
+        assert wait(lambda: firmware_of(w).leds == ("G", "G"))
+        wait(lambda: False, 0.3)
+        assert firmware_of(w).moves == []
+        assert not w.picking
+        if how == "arm not enabled":
+            assert firmware_of(w).servo == dict.fromkeys(START_POSE)  # nothing powered
+    finally:
+        w.close()
+
+
+def test_a_stop_during_the_swing_out_of_view_means_no_measurement_and_no_pick(
+    monkeypatch, isolated
+):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.start_run()
+        fw = firmware_of(w)
+        handle = fw.handle_line
+
+        def stopped_part_way(line):
+            # What the firmware says after STOP ARM lands mid-swing.
+            out = handle(line)
+            if line.startswith("SERVO,"):
+                name = line.split(",")[2]
+                fw.servo[name] = 70
+                out = [f"INFO,servo:{name},70,STOPPED" if o.endswith(",DONE") else o for o in out]
+            return out
+
+        monkeypatch.setattr(fw, "handle_line", stopped_part_way)
+        measured = []
+        monkeypatch.setattr(w.grabber, "wait_until_still", lambda *a, **k: measured.append(1))
+        w.detect()
+        assert wait(lambda: not w.picking and not w.busy)
+        wait(lambda: False, 0.3)
+        assert measured == []  # never measured
+        assert w.last_analysis is None
+        assert fw.leds == ("OFF", "OFF")
+        assert moves_of(w) == CLEAR_VIEW  # nothing after the stopped swing
+        assert fw.servo["SWING"] == 70  # left where it stopped
+        assert w.run.records == []
+        assert any("stopped" in str(args) for args in isolated)  # reported
+    finally:
+        w.close()
+
+
+def test_a_failed_pick_is_recorded_and_nothing_more_is_sent(monkeypatch, isolated):
+    w = harvest_window()
+    try:
+        w.harvest_enabled.setChecked(True)
+        assert wait(lambda: firmware_of(w).enabled)
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.start_run()
+        fw = firmware_of(w)
+        handle = fw.handle_line
+
+        def stop_the_close(line):
+            out = handle(line)
+            if line.startswith("SERVO,") and line.split(",")[2:4] == ["GRIP", "170"]:
+                out = [o.replace(",170,DONE", ",150,STOPPED") for o in out]
+            return out
+
+        monkeypatch.setattr(fw, "handle_line", stop_the_close)
+        w.detect()
+        assert wait(lambda: len(w.run.records) == 1 and not w.picking)
+        assert w.run.records[0].outcome == "pick failed"
+        assert moves_of(w) == CLEAR_VIEW + PICK[:4]
+    finally:
+        w.close()
+
+
+def test_testing_tab_presets_use_the_new_angles():
+    hs = AppSettings().harvest
+    presets = {
+        servo: [(text, getattr(hs, field)) for field, text in moves]
+        for servo, _title, moves in ui.JOG_MOVES
+    }
+    assert presets["SWING"] == [("Rest", 0), ("Wait", 140), ("At spear", 163), ("Release", 50)]
+    assert presets["GRIP"] == [("Open", 120), ("Close", 170)]
+    assert presets["BUNCH"] == [("Rest", 0), ("Bunch", 90)]  # unchanged
