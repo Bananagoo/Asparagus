@@ -202,6 +202,13 @@ class ParametersPanel(QWidget):
             "Decision": SettingsForm(settings.decision),
             "Harvest (arm)": SettingsForm(settings.harvest),
         }
+        for form in self.forms.values():
+            for name, editor in form._editors.items():
+                # The firmware accepts angles 0-180 and speeds of 0-99 ms per degree.
+                if name.endswith("_ms_per_deg"):
+                    editor.setRange(0, 99)
+                elif name.endswith("_deg"):
+                    editor.setRange(0, 180)
         inner = QWidget()
         inner_layout = QVBoxLayout(inner)
         for title, form in self.forms.items():
@@ -228,10 +235,12 @@ class ParametersPanel(QWidget):
         layout.addLayout(buttons)
 
     def reload(self, settings: AppSettings) -> None:
-        forms = list(self.forms.values())
-        forms[0].reload(settings.detection)
-        forms[1].reload(settings.color)
-        forms[2].reload(settings.decision)
+        """Point every form at `settings`: a form left on an old object would keep
+        editing values nothing reads any more."""
+        self.forms["Detection (experimental)"].reload(settings.detection)
+        self.forms["Colour"].reload(settings.color)
+        self.forms["Decision"].reload(settings.decision)
+        self.forms["Harvest (arm)"].reload(settings.harvest)
 
 
 class LogPanel(QPlainTextEdit):

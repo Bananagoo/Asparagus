@@ -202,3 +202,93 @@ def test_alignment_text_says_which_way_the_spear_is_off():
     assert not ok and "8.2 mm right of the slot" in text
     text, ok = alignment(-25.0, 2.0)
     assert not ok and "25.0 mm left of the slot" in text
+
+
+# ---- the routine editor's table: every move the arm makes has a row
+
+
+def test_every_step_of_the_cycle_has_a_row_in_the_routine_editor():
+    from me320_sensing.harvest import ROUTINE
+
+    rows = {(m.servo, m.field) for m in ROUTINE}
+    hs = HarvestSettings()
+    for steps in (clear_view_steps(hs), pick_steps(hs), wait_pose_steps(hs)):
+        for step in steps:
+            assert (step.servo, step.field) in rows
+            assert step.angle == getattr(hs, step.field)
+    # Rows in the order the arm does them: start pose, 0 (clear the view), 1-9.
+    assert [m.number for m in ROUTINE] == ["Start", "Start", *map(str, range(10))]
+
+
+# ---- bunch routine (team, 2026-12-12)
+
+BUNCH_UP = [10, 20, 30, 40, 50, 60]
+BUNCH_DOWN = [50, 40, 30, 20, 10, 0]
+
+
+def test_bunch_defaults():
+    hs = HarvestSettings()
+    assert (hs.bunch_rest_deg, hs.bunch_open_deg, hs.bunch_step_deg) == (0, 60, 10)
+    assert (hs.bunch_step_pause_s, hs.bunch_hold_s) == (0.2, 3.0)
+
+
+def test_bunch_steps_up_holds_and_steps_back_down():
+    from me320_sensing.harvest import run_bunch
+
+    link, firmware = enabled_link()
+    pauses = []
+    run_bunch(link, HarvestSettings(), sleep=pauses.append)
+    hs = HarvestSettings()
+    assert firmware.moves == [("BUNCH", a, hs.bunch_ms_per_deg) for a in BUNCH_UP + BUNCH_DOWN]
+    assert pauses == [0.2] * 6 + [3.0] + [0.2] * 6
+    assert firmware.servo["BUNCH"] == 0
+    assert firmware.servo["SWING"] == 0 and firmware.servo["GRIP"] == 10  # not moved
+
+
+def test_bunch_with_a_step_that_does_not_divide_the_range_lands_exactly():
+    from me320_sensing.harvest import bunch_steps
+
+    up, down = bunch_steps(HarvestSettings(bunch_step_deg=25))
+    assert [s.angle for s in up] == [25, 50, 60]
+    assert [s.angle for s in down] == [35, 10, 0]
+
+
+def test_a_stop_part_way_through_the_bunch_sends_nothing_more():
+    from me320_sensing.harvest import run_bunch
+
+    link, firmware = enabled_link()
+    with pytest.raises(LinkError, match="stopped"):
+        run_bunch(
+            link, HarvestSettings(), sleep=lambda _s: None, stopped=lambda: len(firmware.moves) >= 3
+        )
+    assert [m[1] for m in firmware.moves] == [10, 20, 30]
+
+
+def test_a_stop_during_the_hold_sends_nothing_more():
+    from me320_sensing.harvest import run_bunch
+
+    link, firmware = enabled_link()
+    stop = []
+
+    def sleep(seconds):
+        if seconds == 3.0:
+            stop.append(True)  # STOP ARM pressed while the bunch is held open
+
+    with pytest.raises(LinkError, match="stopped"):
+        run_bunch(link, HarvestSettings(), sleep=sleep, stopped=lambda: bool(stop))
+    assert [m[1] for m in firmware.moves] == BUNCH_UP
+
+
+def test_led_test_lights_red_green_blue_then_off():
+    from me320_sensing.harvest import run_led_test
+
+    link, firmware = enabled_link()
+    sent = []
+    handle = firmware.handle_line
+    firmware.handle_line = lambda line: (sent.append(line), handle(line))[1]
+    pauses = []
+    run_led_test(link, sleep=pauses.append)
+    leds = [line.split(",", 2)[2] for line in sent if line.startswith("LEDS,")]
+    assert leds == ["R,R", "G,G", "B,B", "OFF,OFF"]
+    assert pauses == [0.6, 0.6, 0.6]
+    assert firmware.leds == ("OFF", "OFF")

@@ -188,8 +188,13 @@ class HarvestSettings:
     swing_shake_back_deg: int = 150  # pick step 6: swing back, shakes a stuck spear loose
     swing_release_deg: int = 50  # pick step 7: release position
     grip_release_deg: int = 140  # pick step 8: open to drop the spear (left here after)
-    bunch_rest_deg: int = 0  # buncher on D10: placeholder until tested on the robot
-    bunch_closed_deg: int = 90  # placeholder until tested on the robot
+    # Buncher on D10. Bunch routine as reported by the team 2026-12-12 (not yet verified
+    # by this software): step from rest up to open, hold, then step back to rest.
+    bunch_rest_deg: int = 0  # holds the bunch
+    bunch_open_deg: int = 60  # releases the bunch
+    bunch_step_deg: int = 10  # each increment; the last one may be shorter
+    bunch_step_pause_s: float = 0.2  # pause after each increment
+    bunch_hold_s: float = 3.0  # time held open before going back
     swing_ms_per_deg: int = 5  # 98 degrees in about 0.5 s
     grip_ms_per_deg: int = 3  # open to closed in about 0.5 s
     bunch_ms_per_deg: int = 3

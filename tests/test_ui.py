@@ -648,19 +648,19 @@ def test_arm_test_buttons_need_the_arm_enabled_and_move_one_servo():
 def test_buncher_buttons_move_only_the_buncher_at_its_own_speed():
     w = harvest_window()
     try:
-        assert not w.jog_buttons["bunch_closed_deg"].isEnabled()
+        assert not w.jog_buttons["bunch_open_deg"].isEnabled()
         w.harvest_enabled.setChecked(True)
-        assert wait(lambda: w.jog_buttons["bunch_closed_deg"].isEnabled())
+        assert wait(lambda: w.jog_buttons["bunch_open_deg"].isEnabled())
         w.settings.harvest.bunch_ms_per_deg = 7
-        w.jog_buttons["bunch_closed_deg"].click()
+        w.jog_buttons["bunch_open_deg"].click()
         assert wait(
             lambda: (
-                firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 90} and not w.picking
+                firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 60} and not w.picking
             )
         )
         w.jog_buttons["bunch_rest_deg"].click()
         assert wait(lambda: firmware_of(w).servo["BUNCH"] == 0 and not w.picking)
-        assert firmware_of(w).moves == [("BUNCH", 90, 7), ("BUNCH", 0, 7)]
+        assert firmware_of(w).moves == [("BUNCH", 60, 7), ("BUNCH", 0, 7)]
     finally:
         w.close()
 
@@ -761,7 +761,7 @@ def test_one_motor_can_be_powered_where_it_sits_without_enabling_the_arm():
         assert not w.harvest_enabled.isChecked()
         assert not w.power_buttons["BUNCH"].isEnabled()
         assert w.angle_labels["BUNCH"].text() == "now 40°"
-        assert w.jog_buttons["bunch_closed_deg"].isEnabled()
+        assert w.jog_buttons["bunch_open_deg"].isEnabled()
         assert w.power_buttons["SWING"].isEnabled()  # the others are still limp
         assert not w.go_buttons["SWING"].isEnabled()
         assert not w.jog_buttons["swing_spear_deg"].isEnabled()
@@ -1126,4 +1126,472 @@ def test_testing_tab_presets_use_the_new_angles():
     }
     assert presets["SWING"] == [("Rest", 0), ("Wait", 140), ("At spear", 163), ("Release", 50)]
     assert presets["GRIP"] == [("Open", 120), ("Close", 170)]
-    assert presets["BUNCH"] == [("Rest", 0), ("Bunch", 90)]  # unchanged
+    assert presets["BUNCH"] == [("Rest", 0), ("Release bunch", 60)]  # team, 2026-12-12
+
+
+# ------------------------------------------------ pick-routine editor (2026-12-12)
+
+
+def arm_on(w):
+    """Tick Arm enabled and wait until the laptop side has caught up too: the
+    firmware is powered a moment before the link and the buttons know it."""
+    w.harvest_enabled.setChecked(True)
+    assert wait(lambda: w.link.servo_angles == START_POSE and w.go_buttons["BUNCH"].isEnabled())
+
+
+def test_reset_to_defaults_keeps_the_harvest_form_editing_the_live_settings():
+    """Bug: Reset to defaults replaced self.settings, but the Harvest (arm) form kept
+    editing the old object, so later edits silently stopped affecting picks."""
+    w = make_window()
+    try:
+        w.reset_settings()
+        form = w.params_panel.forms["Harvest (arm)"]
+        form._editors["swing_spear_deg"].setValue(150)
+        assert w.settings.harvest.swing_spear_deg == 150
+    finally:
+        w.close()
+
+
+def test_reset_to_defaults_keeps_the_routine_editor_on_the_live_settings():
+    w = make_window()
+    try:
+        w.routine_boxes["swing_spear_deg"].setValue(150)
+        w.reset_settings()
+        assert w.routine_boxes["swing_spear_deg"].value() == 163  # shows the reset value
+        w.routine_boxes["swing_spear_deg"].setValue(155)
+        assert w.settings.harvest.swing_spear_deg == 155
+        assert w.params_panel.forms["Harvest (arm)"]._editors["swing_spear_deg"].value() == 155
+    finally:
+        w.close()
+
+
+def test_parameters_panel_limits_angles_and_speeds():
+    w = make_window()
+    try:
+        editors = w.params_panel.forms["Harvest (arm)"]._editors
+        assert (editors["swing_spear_deg"].minimum(), editors["swing_spear_deg"].maximum()) == (
+            0,
+            180,
+        )
+        assert (editors["grip_ms_per_deg"].minimum(), editors["grip_ms_per_deg"].maximum()) == (
+            0,
+            99,
+        )
+    finally:
+        w.close()
+
+
+def test_routine_editor_has_one_row_per_move_and_one_box_per_setting():
+    from me320_sensing.harvest import ROUTINE
+
+    w = make_window()
+    try:
+        w.tabs.setCurrentWidget(w.run_tab)
+        angle_fields = [m.field for m in ROUTINE]
+        assert set(angle_fields) <= set(w.routine_boxes)
+        assert len(w.routine_go_buttons) == len(ROUTINE) == 12
+        # Start pose swing and step 9 are one setting: one box, the other row refers to it.
+        assert angle_fields.count("swing_wait_deg") == 2
+        ((ref, field),) = w._routine_refs
+        assert field == "swing_wait_deg" and "140°" in ref.text()
+        w.routine_boxes["swing_wait_deg"].setValue(135)
+        assert "135°" in ref.text()
+        for field in ("swing_ms_per_deg", "settle_after_close_s", "bunch_open_deg", "bunch_hold_s"):
+            assert field in w.routine_boxes
+        assert w.routine_area.isVisible()  # on the Run tab, not behind Advanced
+    finally:
+        w.close()
+
+
+def test_routine_angles_refuse_values_outside_0_to_180():
+    w = make_window()
+    try:
+        box = w.routine_boxes["swing_shake_back_deg"]
+        assert (box.minimum(), box.maximum()) == (0, 180)
+        box.setValue(250)
+        assert box.value() == 180 and w.settings.harvest.swing_shake_back_deg == 180
+        box.setValue(-5)
+        assert box.value() == 0 and w.settings.harvest.swing_shake_back_deg == 0
+    finally:
+        w.close()
+
+
+def test_a_routine_edit_applies_to_the_next_pick_and_is_saved(tmp_path):
+    import json
+
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.routine_boxes["swing_shake_back_deg"].setValue(155)
+        w.routine_boxes["swing_ms_per_deg"].setValue(6)
+        # The Parameters form shows the same value.
+        form = w.params_panel.forms["Harvest (arm)"]
+        assert form._editors["swing_shake_back_deg"].value() == 155
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.detect()
+        assert wait(lambda: len(firmware_of(w).moves) == 10 and not w.picking)
+        expected = CLEAR_VIEW + PICK
+        expected[6] = ("SWING", 155)
+        assert moves_of(w) == expected
+        assert firmware_of(w).moves[6][2] == 6
+        path = tmp_path / "calibration_data" / "settings.json"
+        assert wait(lambda: path.exists(), 3.0)
+        saved = json.loads(path.read_text())["harvest"]
+        assert saved["swing_shake_back_deg"] == 155 and saved["swing_ms_per_deg"] == 6
+    finally:
+        w.close()
+
+
+def test_routine_go_moves_one_motor_now_and_is_refused_when_limp():
+    from me320_sensing.harvest import ROUTINE
+
+    w = harvest_window()
+    try:
+        row = [m.field for m in ROUTINE].index("swing_spear_deg")
+        w.routine_go_buttons[row].click()  # limp: refused, with a message
+        wait(lambda: False, 0.2)
+        assert firmware_of(w).moves == []
+        assert "limp" in w.statusBar().currentMessage()
+        arm_on(w)
+        w.routine_boxes["swing_spear_deg"].setValue(158)
+        w.routine_go_buttons[row].click()
+        assert wait(lambda: firmware_of(w).servo["SWING"] == 158 and not w.picking)
+        assert moves_of(w) == [("SWING", 158)]
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_reset_routine_asks_first(monkeypatch, tmp_path, confirm):
+    import json
+
+    asked = []
+
+    def question(*args):
+        asked.append(args[1:])
+        return QMessageBox.StandardButton.Yes if confirm else QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", question)
+    w = make_window()
+    try:
+        w.routine_boxes["grip_closed_deg"].setValue(160)
+        w.routine_boxes["bunch_hold_s"].setValue(5.0)
+        w.reset_routine_button.click()
+        assert len(asked) == 1
+        hs = w.settings.harvest
+        if confirm:
+            assert (hs.grip_closed_deg, hs.bunch_hold_s) == (170, 3.0)
+            assert w.routine_boxes["grip_closed_deg"].value() == 170
+            saved = json.loads((tmp_path / "calibration_data" / "settings.json").read_text())
+            assert saved["harvest"]["grip_closed_deg"] == 170
+        else:
+            assert (hs.grip_closed_deg, hs.bunch_hold_s) == (160, 5.0)
+    finally:
+        w.close()
+
+
+def test_run_tab_keeps_its_controls_when_the_routine_is_shown():
+    w = make_window()
+    try:
+        w.tabs.setCurrentWidget(w.run_tab)
+        wait(lambda: False, 0.1)
+        for widget in (
+            w.detect_button,
+            w.bunch_button,
+            w.run_timer_label,
+            w.start_run_button,
+            w.stop_run_button,
+        ):
+            assert widget.isVisible() and widget.height() >= widget.minimumSizeHint().height()
+        assert w.run_table.isVisible() and w.run_table.height() >= 70  # header and a row
+        assert not w.run_table.visibleRegion().isEmpty()
+        w.routine_toggle.click()  # folds away
+        assert not w.routine_area.isVisible()
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ bunch routine (team, 2026-12-12)
+
+
+def _quick_bunch(w, pause=0.0, hold=0.0):
+    w.settings.harvest.bunch_step_pause_s = pause
+    w.settings.harvest.bunch_hold_s = hold
+
+
+def test_bunch_button_steps_the_buncher_open_and_back():
+    w = harvest_window()
+    try:
+        arm_on(w)
+        _quick_bunch(w)
+        w.bunch_button.click()
+        assert w.picking
+        assert wait(lambda: not w.picking)
+        rate = w.settings.harvest.bunch_ms_per_deg
+        up, down = [10, 20, 30, 40, 50, 60], [50, 40, 30, 20, 10, 0]
+        assert firmware_of(w).moves == [("BUNCH", a, rate) for a in up + down]
+        assert firmware_of(w).servo == {"SWING": 140, "GRIP": 170, "BUNCH": 0}
+    finally:
+        w.close()
+
+
+def test_bunch_waits_the_configured_pauses(monkeypatch):
+    from me320_sensing import harvest
+
+    w = harvest_window()
+    try:
+        arm_on(w)
+        pauses = []
+        real = harvest.run_bunch
+        monkeypatch.setattr(
+            ui,
+            "run_bunch",
+            lambda link, hs, sleep, stopped: real(link, hs, pauses.append, None, stopped),
+        )
+        w.test_bunch_button.click()  # the Testing tab's button does the same
+        assert wait(lambda: not w.picking)
+        assert pauses == [0.2] * 6 + [3.0] + [0.2] * 6
+    finally:
+        w.close()
+
+
+def test_bunch_is_refused_while_the_buncher_is_limp():
+    w = harvest_window()
+    try:
+        w.bunch_button.click()
+        wait(lambda: False, 0.2)
+        assert firmware_of(w).moves == [] and not w.picking
+        assert "BUNCH refused" in w.statusBar().currentMessage()
+        assert "limp" in w.statusBar().currentMessage()
+    finally:
+        w.close()
+
+
+def test_a_detect_and_a_manual_move_are_refused_while_bunching():
+    w = harvest_window()
+    try:
+        arm_on(w)
+        _quick_bunch(w, pause=0.05, hold=0.3)
+        w.bunch()
+        assert w.picking
+        w.tabs.setCurrentWidget(w.run_tab)
+        w.detect_button.click()
+        assert "busy" in w.warning_label.text()  # on screen, not only in the log
+        assert w.last_analysis is None and not w.busy
+        w.move_to("SWING", 100)
+        assert "busy" in w.statusBar().currentMessage()
+        assert wait(lambda: not w.picking)
+        assert {m[0] for m in firmware_of(w).moves} == {"BUNCH"}
+    finally:
+        w.close()
+
+
+def test_stop_arm_aborts_the_bunch(isolated):
+    w = harvest_window()
+    try:
+        arm_on(w)
+        _quick_bunch(w, pause=0.1, hold=3.0)
+        w.bunch()
+        assert wait(lambda: len(firmware_of(w).moves) >= 2)
+        w.stop_button.click()
+        assert wait(lambda: not w.picking, 2.0)  # not after the 3 s hold
+        sent = len(firmware_of(w).moves)
+        wait(lambda: False, 0.4)
+        assert len(firmware_of(w).moves) == sent < 12  # nothing more after the stop
+        assert any("stopped" in str(args) for args in isolated)
+        # A later bunch is not aborted by that old STOP.
+        _quick_bunch(w)
+        w.move_to("BUNCH", 0)
+        assert wait(lambda: not w.picking)
+        before = len(firmware_of(w).moves)
+        w.bunch()
+        assert wait(lambda: not w.picking)
+        assert len(firmware_of(w).moves) == before + 12
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ Testing tab: directions and refusals
+
+
+def test_nudges_say_which_way_each_motor_goes():
+    from PySide6.QtWidgets import QLabel
+
+    w = make_window()
+    try:
+        texts = {label.text() for label in w.testing_tab.findChildren(QLabel)}
+        for servo in ("SWING", "GRIP", "BUNCH"):
+            assert {ui.DIRECTIONS[servo]["down"], ui.DIRECTIONS[servo]["up"]} <= texts
+        assert w.nudge_buttons[("GRIP", 5)].toolTip().startswith("Close the gripper by 5°")
+        assert w.nudge_buttons[("GRIP", -10)].toolTip().startswith("Open the gripper by 10°")
+        assert "towards the spear" in w.nudge_buttons[("SWING", 1)].toolTip()
+        assert "releasing the bunch" in w.nudge_buttons[("BUNCH", 10)].toolTip()
+    finally:
+        w.close()
+
+
+def test_preset_buttons_show_their_angle_and_follow_edits():
+    w = make_window()
+    try:
+        texts = [w.jog_buttons[f].text() for _s, _t, moves in ui.JOG_MOVES for f, _ in moves]
+        assert texts == [
+            "Rest 0°",
+            "Wait 140°",
+            "At spear 163°",
+            "Release 50°",
+            "Open 120°",
+            "Close 170°",
+            "Rest 0°",
+            "Release bunch 60°",
+        ]
+        w.routine_boxes["swing_spear_deg"].setValue(160)
+        assert w.jog_buttons["swing_spear_deg"].text() == "At spear 160°"
+        w.params_panel.forms["Harvest (arm)"]._editors["grip_open_deg"].setValue(115)
+        assert w.jog_buttons["grip_open_deg"].text() == "Open 115°"
+        assert w.routine_boxes["grip_open_deg"].value() == 115
+    finally:
+        w.close()
+
+
+def test_testing_tab_buttons_are_not_truncated():
+    from PySide6.QtWidgets import QPushButton
+
+    w = make_window()
+    try:
+        w.tabs.setCurrentWidget(w.testing_tab)
+        wait(lambda: False, 0.1)
+        for button in w.testing_tab.findChildren(QPushButton):
+            if button.isVisible():
+                assert button.width() >= button.fontMetrics().horizontalAdvance(button.text())
+    finally:
+        w.close()
+
+
+def test_a_testing_move_while_the_arm_is_busy_says_so(monkeypatch):
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.picking = True  # as during a pick
+        w.nudge_buttons[("SWING", 5)].click()
+        assert "busy" in w.statusBar().currentMessage()
+        assert "busy" in w.log_panel.toPlainText().splitlines()[-1]
+        w.picking = False
+        wait(lambda: False, 0.2)
+        assert firmware_of(w).moves == []
+    finally:
+        w.close()
+
+
+def test_a_manual_nudge_works_during_a_timed_run():
+    w = harvest_window()
+    try:
+        arm_on(w)
+        w.start_run()
+        w.tabs.setCurrentWidget(w.testing_tab)
+        w.nudge_buttons[("GRIP", -5)].click()
+        assert wait(lambda: firmware_of(w).servo["GRIP"] == 165 and not w.picking)
+        assert w.run.active and w.stop_run_button.isEnabled()
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ LEDs
+
+
+def _leds_sent(monkeypatch, w):
+    fw = firmware_of(w)
+    sent = []
+    handle = fw.handle_line
+
+    def recording(line):
+        if line.startswith("LEDS,"):
+            sent.append(line.split(",", 2)[2])
+        return handle(line)
+
+    monkeypatch.setattr(fw, "handle_line", recording)
+    return sent
+
+
+def test_led_test_cycles_red_green_blue_then_off(monkeypatch):
+    w = harvest_window()
+    try:
+        sent = _leds_sent(monkeypatch, w)
+        pauses = []
+        w._sleep = pauses.append
+        w.led_test_button.click()
+        assert wait(lambda: not w._led_testing)
+        assert sent == ["R,R", "G,G", "B,B", "OFF,OFF"]
+        assert pauses == [0.6, 0.6, 0.6]
+    finally:
+        w.close()
+
+
+def test_led_test_is_refused_without_the_arduino_or_while_the_arm_is_busy():
+    w = make_window()
+    try:
+        w.led_test()
+        assert "LED test refused" in w.statusBar().currentMessage()
+    finally:
+        w.close()
+    w = harvest_window()
+    try:
+        w.picking = True
+        w.led_test()
+        assert "LED test refused" in w.statusBar().currentMessage()
+        assert not w._led_testing
+    finally:
+        w.picking = False
+        w.close()
+
+
+def test_leds_go_off_while_a_new_spear_is_measured(monkeypatch):
+    w = harvest_window()
+    try:
+        w._set_demo_scene("dark-healthy-long")
+        wait(lambda: False, 0.2)
+        w.test_button.click()
+        assert wait(lambda: not w.busy and firmware_of(w).leds == ("G", "G"))
+        sent = _leds_sent(monkeypatch, w)
+        seen = []
+        still = w.grabber.wait_until_still
+
+        def measuring(*args, **kwargs):
+            seen.append(firmware_of(w).leds)
+            return still(*args, **kwargs)
+
+        monkeypatch.setattr(w.grabber, "wait_until_still", measuring)
+        w.test_button.click()
+        assert wait(lambda: not w.busy and sent == ["OFF,OFF", "G,G"])
+        assert seen == [("OFF", "OFF")]  # the old verdict was not showing while measuring
+    finally:
+        w.close()
+
+
+# ------------------------------------------------ top bar and Run tab
+
+
+def test_escape_sends_stop():
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    w = harvest_window()
+    try:
+        assert "all three motors" in w.stop_button.toolTip()
+        w.activateWindow()
+        wait(lambda: False, 0.1)
+        QTest.keyClick(w, Qt.Key.Key_Escape)
+        assert wait(lambda: w.link.last_tx.startswith("STOP,"), 3.0)
+    finally:
+        w.close()
+
+
+def test_detect_button_says_whether_it_picks():
+    w = harvest_window()
+    try:
+        assert w.detect_button.text() == "DETECT  (Space)"
+        assert "out of the camera's view" in w.detect_button.toolTip()
+        w.harvest_enabled.setChecked(True)
+        assert w.detect_button.text().replace("&&", "&") == "DETECT & PICK  (Space)"
+    finally:
+        w.close()

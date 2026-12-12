@@ -9,19 +9,22 @@ QThreadPool so the UI never blocks.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QDockWidget,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -32,6 +35,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -57,6 +61,7 @@ from me320_sensing.config import (
     LOG_DIR,
     SETTINGS_PATH,
     AppSettings,
+    HarvestSettings,
 )
 from me320_sensing.detection import (
     SpearAnalysis,
@@ -64,7 +69,16 @@ from me320_sensing.detection import (
     capture_backdrop_reference,
     draw_detection_overlay,
 )
-from me320_sensing.harvest import alignment, clear_view, return_to_wait, run_pick, verdict
+from me320_sensing.harvest import (
+    ROUTINE,
+    alignment,
+    clear_view,
+    return_to_wait,
+    run_bunch,
+    run_led_test,
+    run_pick,
+    verdict,
+)
 from me320_sensing.models import Decision
 from me320_sensing.runs import RunSession, SpearRecord, format_elapsed
 from me320_sensing.serial_link import (
@@ -115,8 +129,32 @@ JOG_MOVES = (
         ),
     ),
     ("GRIP", "Gripper", (("grip_open_deg", "Open"), ("grip_closed_deg", "Close"))),
-    ("BUNCH", "Buncher", (("bunch_rest_deg", "Rest"), ("bunch_closed_deg", "Bunch"))),
+    ("BUNCH", "Buncher", (("bunch_rest_deg", "Rest"), ("bunch_open_deg", "Release bunch"))),
 )
+MOTOR_NAMES = {servo: title for servo, title, _moves in JOG_MOVES}
+# What a lower / higher angle does to each motor, as reported by the team on 2026-12-12
+# (not yet checked by this software on the robot): correct them here after testing.
+# Captions sit over the nudge buttons; {n} in a tooltip is the nudge size in degrees.
+DIRECTIONS = {
+    "SWING": {
+        "down": "◀ to rest",
+        "up": "to spear ▶",
+        "down_tip": "Swing {n}° towards rest, out of the camera's view",
+        "up_tip": "Swing {n}° towards the spear",
+    },
+    "GRIP": {
+        "down": "◀ opens",
+        "up": "closes ▶",
+        "down_tip": "Open the gripper by {n}°",
+        "up_tip": "Close the gripper by {n}°",
+    },
+    "BUNCH": {
+        "down": "◀ back to rest",
+        "up": "releases ▶",
+        "down_tip": "Move the buncher {n}° back towards rest",
+        "up_tip": "Move the buncher {n}° towards releasing the bunch",
+    },
+}
 NUDGE_STEPS = (-10, -5, -1, 1, 5, 10)  # degrees; small moves for finding a motor's limits
 # Per servo: (HarvestSettings field for its speed, field for its rest angle)
 SERVO_SETTINGS = {
@@ -124,6 +162,23 @@ SERVO_SETTINGS = {
     "GRIP": ("grip_ms_per_deg", "grip_open_deg"),
     "BUNCH": ("bunch_ms_per_deg", "bunch_rest_deg"),
 }
+# Routine editor, Timing area: (field, label, unit, maximum, decimals; 0 = whole number)
+TIMING_FIELDS = (
+    ("swing_ms_per_deg", "Swing speed", " ms/°", 99, 0),
+    ("grip_ms_per_deg", "Gripper speed", " ms/°", 99, 0),
+    ("bunch_ms_per_deg", "Buncher speed", " ms/°", 99, 0),
+    ("settle_after_swing_s", "Settle after a swing", " s", 10, 2),
+    ("settle_after_close_s", "Settle after closing", " s", 10, 2),
+    ("settle_after_open_s", "Settle after opening", " s", 10, 2),
+)
+BUNCH_FIELDS = (
+    ("bunch_rest_deg", "Rest", "°", 180, 0),
+    ("bunch_open_deg", "Open", "°", 180, 0),
+    ("bunch_step_deg", "Step", "°", 180, 0),
+    ("bunch_step_pause_s", "Pause per step", " s", 10, 2),
+    ("bunch_hold_s", "Hold open", " s", 30, 1),
+)
+AUTOSAVE_MS = 500  # routine edits are saved this long after the last change
 
 
 def _typed(box: QSpinBox) -> int:
@@ -136,6 +191,15 @@ def _typed(box: QSpinBox) -> int:
     box.interpretText()
     box.setValue(box.value())  # redraw the text even when the number did not change
     return box.value()
+
+
+class _SpaceDetects(QObject):
+    """Lets the Space shortcut through when a number box has the focus. A box would
+    otherwise swallow Space, so after fixing an angle detect would not work."""
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
+        # Swallowed before the box can accept it, so the window's shortcut fires.
+        return event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space
 
 
 def _paint(button: QPushButton, color: str, font_px: int) -> None:
@@ -195,6 +259,11 @@ class MainWindow(QMainWindow):
         # True while a detection owns the arm: it swung out of view to measure, and must
         # end with a pick or a return to the wait pose.
         self._arm_cycle = False
+        # Set by STOP ARM: a bunch checks it between moves, as a STOP that lands during a
+        # pause stops nothing on the Arduino.
+        self._arm_stop = threading.Event()
+        self._led_testing = False
+        self._sleep = time.sleep  # LED test pauses; tests replace it
         self.run: RunSession | None = None  # the current (or last) timed run
         self._reported_error: str | None = None
         self._tasks: set[_Task] = set()
@@ -208,6 +277,11 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("ME-320 Sensing Lab" + (" — SIMULATED DEMO" if demo_mode else ""))
         self.resize(1280, 820)
+        # Routine edits are saved by themselves, once the operator stops changing them.
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(AUTOSAVE_MS)
+        self._save_timer.timeout.connect(self._autosave)
         self._build_run_view()
         self._build_debug_docks()
         self._build_menus()
@@ -219,6 +293,7 @@ class MainWindow(QMainWindow):
         self.heartbeat.timeout.connect(self._heartbeat)
         self.heartbeat.start(5000)
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self._space_pressed)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.stop_arm)
 
         # A calibration is never loaded from an earlier session: the camera, lighting
         # and board placement change, so every run starts by calibrating.
@@ -239,16 +314,19 @@ class MainWindow(QMainWindow):
         self.harvest_enabled.setToolTip(
             "Powers the servos: a limp motor jumps to the start pose now (swing at its "
             "wait angle, gripper closed, buncher at rest); a motor already powered stays "
-            "where it is. DETECT + HARVEST then swings out of view, measures, and picks "
+            "where it is. DETECT & PICK then swings out of view, measures, and picks "
             "valid spears. Always off when the app starts."
         )
         self.harvest_enabled.setStyleSheet("font-size: 16px; font-weight: 600;")
         self.harvest_enabled.setChecked(False)  # never remembered: OFF at every start
         self.harvest_enabled.toggled.connect(self._toggle_harvest)
-        self.stop_button = QPushButton("STOP ARM")
-        self.stop_button.setToolTip("Halt both servos where they are, even mid-pick")
-        _paint(self.stop_button, RED, 16)
-        self.stop_button.setMinimumWidth(140)
+        self.stop_button = QPushButton("STOP ARM  (Esc)")
+        self.stop_button.setToolTip(
+            "Halt all three motors (swing, gripper, buncher) where they are, even mid-pick "
+            "or mid-bunch. Keyboard: Esc."
+        )
+        _paint(self.stop_button, RED, 22)  # the emergency control: the biggest button up here
+        self.stop_button.setMinimumSize(220, 52)
         self.stop_button.clicked.connect(self.stop_arm)
         top.addWidget(self.harvest_enabled)
         top.addWidget(self.stop_button)
@@ -356,6 +434,11 @@ class MainWindow(QMainWindow):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for box in central.findChildren(QCheckBox):
             box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for area in central.findChildren(QScrollArea):
+            area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._space_filter = _SpaceDetects(self)
+        for box in central.findChildren(QAbstractSpinBox):
+            box.installEventFilter(self._space_filter)
 
     def _build_calibration_tab(self) -> QWidget:
         connections = QGroupBox("Connections")
@@ -434,28 +517,56 @@ class MainWindow(QMainWindow):
         self.test_button.clicked.connect(lambda: self.detect(allow_pick=False))
 
         arm = QGroupBox("Move the motors by hand")
-        grid = QGridLayout(arm)
+        arm_layout = QVBoxLayout(arm)
         self.jog_buttons: dict[str, QPushButton] = {}
         self.angle_boxes: dict[str, QSpinBox] = {}
         self.go_buttons: dict[str, QPushButton] = {}
         self.power_buttons: dict[str, QPushButton] = {}
         self.nudge_buttons: dict[tuple[str, int], QPushButton] = {}
         self.angle_labels: dict[str, QLabel] = {}
-        preset_cols = max(len(moves) for _, _, moves in JOG_MOVES)
-        for r, (servo, title, moves) in enumerate(JOG_MOVES):
-            grid.addWidget(QLabel(title), r, 0)
-            for c, (field, text) in enumerate(moves):
-                button = QPushButton(text)
-                button.setMinimumHeight(36)
+        # Two lines per motor so the whole row fits the right-hand pane:
+        # name, presets, "now N°" / angle box, Power on, Go, nudges with their direction.
+        for servo, title, moves in JOG_MOVES:
+            frame = QFrame()
+            frame.setObjectName("motor")
+            frame.setStyleSheet(
+                "#motor { border: 1px solid rgba(136, 136, 136, 0.35); border-radius: 8px; }"
+            )
+            lines = QVBoxLayout(frame)
+            lines.setContentsMargins(8, 6, 8, 6)
+            lines.setSpacing(4)
+            line1, line2 = QHBoxLayout(), QHBoxLayout()
+            name = QLabel(title)
+            name.setStyleSheet("font-size: 16px; font-weight: 700;")
+            name.setMinimumWidth(72)
+            line1.addWidget(name)
+            for field, _text in moves:
+                button = QPushButton()
+                button.setMinimumHeight(32)
                 button.clicked.connect(lambda _=False, s=servo, f=field: self.jog(s, f))
                 self.jog_buttons[field] = button
-                grid.addWidget(button, r, c + 1)
+                line1.addWidget(button)
+            if servo == "BUNCH":
+                self.test_bunch_button = QPushButton("BUNCH")
+                self.test_bunch_button.setToolTip(self._bunch_tooltip())
+                _paint(self.test_bunch_button, "#6a1b9a", 15)
+                self.test_bunch_button.clicked.connect(self.bunch)
+                line1.addWidget(self.test_bunch_button)
+            line1.addStretch()
+            now = QLabel("now –")
+            now.setMinimumWidth(90)
+            now.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            now.setStyleSheet("font-size: 20px; font-weight: 700;")
+            now.setToolTip("The absolute angle this motor was last moved to")
+            self.angle_labels[servo] = now
+            line1.addWidget(now)
+
             _rate, rest_field = SERVO_SETTINGS[servo]
             box = QSpinBox()
             box.setRange(0, SERVO_MAX_DEG)
             box.setValue(getattr(self.settings.harvest, rest_field))
             box.setSuffix("°")
-            box.setMinimumHeight(36)
+            box.setMinimumHeight(32)
             # A typed angle outside the range becomes the nearest allowed one, on screen.
             box.setCorrectionMode(QSpinBox.CorrectionMode.CorrectToNearestValue)
             box.setToolTip(
@@ -463,7 +574,7 @@ class MainWindow(QMainWindow):
                 "then Power on. Powered motor: where to send it, then Go."
             )
             power = QPushButton("Power on here")
-            power.setMinimumHeight(36)
+            power.setMinimumHeight(32)
             power.setToolTip(
                 "Powers only this motor, holding the angle in the box. It stays still if "
                 "that is the angle it is sitting at; otherwise it jumps there at full speed."
@@ -471,65 +582,95 @@ class MainWindow(QMainWindow):
             power.clicked.connect(lambda _=False, s=servo, b=box: self.power_on(s, _typed(b)))
             self.power_buttons[servo] = power
             go = QPushButton("Go")
-            go.setMinimumHeight(36)
+            go.setMinimumHeight(32)
             go.clicked.connect(lambda _=False, s=servo, b=box: self.move_to(s, _typed(b)))
             self.angle_boxes[servo] = box
             self.go_buttons[servo] = go
-            grid.addWidget(box, r, preset_cols + 1)
-            grid.addWidget(power, r, preset_cols + 2)
-            grid.addWidget(go, r, preset_cols + 3)
+            for w in (box, power, go):
+                line2.addWidget(w, 0, Qt.AlignmentFlag.AlignBottom)
+            line2.addStretch()
+            nudges = QGridLayout()
+            nudges.setHorizontalSpacing(3)
+            nudges.setVerticalSpacing(0)
+            words = DIRECTIONS[servo]
+            half = len(NUDGE_STEPS) // 2
+            for c, (key, align) in enumerate(
+                (("down", Qt.AlignmentFlag.AlignLeft), ("up", Qt.AlignmentFlag.AlignRight))
+            ):
+                caption = QLabel(words[key])
+                caption.setStyleSheet(f"color: {MUTED}; font-size: 12px; font-weight: 600;")
+                nudges.addWidget(caption, 0, c * half, 1, half, align)
             for c, delta in enumerate(NUDGE_STEPS):
                 nudge = QPushButton(f"{delta:+d}°")
-                nudge.setMinimumHeight(36)
-                nudge.setToolTip(f"Move {abs(delta)}° from where the motor is now")
+                nudge.setMinimumHeight(32)
+                nudge.setMinimumWidth(44)
+                tip = words["up_tip" if delta > 0 else "down_tip"]
+                nudge.setToolTip(tip.format(n=abs(delta)) + " from where it is now")
                 nudge.clicked.connect(lambda _=False, s=servo, d=delta: self.nudge(s, d))
                 self.nudge_buttons[(servo, delta)] = nudge
-                grid.addWidget(nudge, r, preset_cols + 4 + c)
-            now = QLabel("now –")
-            now.setMinimumWidth(100)
-            now.setStyleSheet("font-size: 20px; font-weight: 700;")
-            now.setToolTip("The absolute angle this motor was last moved to")
-            self.angle_labels[servo] = now
-            grid.addWidget(now, r, preset_cols + 4 + len(NUDGE_STEPS))
+                nudges.addWidget(nudge, 1, c)
+            line2.addLayout(nudges)
+            lines.addLayout(line1)
+            lines.addLayout(line2)
+            arm_layout.addWidget(frame)
+        self._refresh_presets()
         self.limp_button = QPushButton("All motors off (limp)")
-        self.limp_button.setMinimumHeight(36)
+        self.limp_button.setMinimumHeight(32)
         self.limp_button.setToolTip(
             "Cuts the signal to every motor. Also switches Arm enabled off."
         )
         self.limp_button.clicked.connect(self.all_motors_off)
-        grid.addWidget(self.limp_button, len(JOG_MOVES), 0, 1, preset_cols + 1)
         note = QLabel(
             "A motor only stays still at power-on if the angle in its box is where it is "
-            "sitting. Saved angles and timings: Advanced → Parameters → Harvest (arm)."
+            "sitting. The pick angles and timings: Run tab → Pick routine."
         )
         note.setStyleSheet(f"color: {MUTED};")
         note.setWordWrap(True)
-        grid.addWidget(note, len(JOG_MOVES), preset_cols + 1, 1, 4 + len(NUDGE_STEPS))
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.limp_button)
+        bottom.addWidget(note, 1)
+        arm_layout.addLayout(bottom)
 
         tools = QGroupBox("Tools")
-        tools_row = QHBoxLayout(tools)
-        for text, slot, tip in (
-            ("Re-analyse last burst", self.reanalyze, "Same frames, current parameters. No LEDs."),
-            ("Save snapshot", self.save_snapshot, "One camera frame to captures/"),
-            ("Save last burst", self.save_burst, "The frames of the last detection"),
+        tools_grid = QGridLayout(tools)
+        self.led_test_button = QPushButton("LED test")
+        self.led_test_button.setToolTip(
+            "Both LEDs red, green, blue, then off (about 0.6 s each): checks every channel."
+        )
+        self.led_test_button.clicked.connect(self.led_test)
+        for i, (text, slot, tip) in enumerate(
             (
-                "Advanced…  (Ctrl+D)",
-                lambda: self.toggle_debug(not self._debug_visible()),
-                "Parameters, algorithm view, Arduino port, log",
-            ),
+                (
+                    "Re-analyse last burst",
+                    self.reanalyze,
+                    "Same frames, current parameters. No LEDs.",
+                ),
+                ("Save snapshot", self.save_snapshot, "One camera frame to captures/"),
+                ("Save last burst", self.save_burst, "The frames of the last detection"),
+                (
+                    "Advanced…  (Ctrl+D)",
+                    lambda: self.toggle_debug(not self._debug_visible()),
+                    "Parameters, algorithm view, Arduino port, log",
+                ),
+            )
         ):
             button = QPushButton(text)
             button.setToolTip(tip)
             button.clicked.connect(slot)
-            tools_row.addWidget(button)
-        tools_row.addStretch()
+            tools_grid.addWidget(button, i // 3, i % 3)
+        tools_grid.addWidget(self.led_test_button, 1, 1)
 
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
         layout.addWidget(self.test_button)
         layout.addWidget(arm)
         layout.addWidget(tools)
         layout.addStretch()
+        # Scrolls rather than squashing the motor rows on a short screen.
+        tab = QScrollArea()
+        tab.setWidgetResizable(True)
+        tab.setFrameShape(QFrame.Shape.NoFrame)
+        tab.setWidget(inner)
         return tab
 
     def _build_run_tab(self) -> QWidget:
@@ -552,9 +693,22 @@ class MainWindow(QMainWindow):
 
         self.detect_button = QPushButton("DETECT  (Space)")
         self.detect_button.setMinimumHeight(72)
+        self.detect_button.setToolTip(
+            "With Arm enabled: swings the arm out of the camera's view, measures, lights "
+            "the LEDs, then picks a valid spear or swings back to wait. Without it: "
+            "measures and lights the LEDs only."
+        )
         _paint(self.detect_button, BLUE, 24)
         # A lambda: clicked(bool) would otherwise arrive as allow_pick=False.
         self.detect_button.clicked.connect(lambda: self.detect(allow_pick=True))
+        self.bunch_button = QPushButton("BUNCH")
+        self.bunch_button.setMinimumSize(150, 72)
+        self.bunch_button.setToolTip(self._bunch_tooltip())
+        _paint(self.bunch_button, "#6a1b9a", 24)
+        self.bunch_button.clicked.connect(self.bunch)
+        action_row = QHBoxLayout()
+        action_row.addWidget(self.detect_button, 1)
+        action_row.addWidget(self.bunch_button)
         self.run_summary_label = QLabel("No run yet. Start run to time and save each spear.")
         self.run_summary_label.setWordWrap(True)
         self.run_summary_label.setStyleSheet(f"color: {MUTED};")
@@ -565,14 +719,150 @@ class MainWindow(QMainWindow):
         self.run_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.run_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.run_table.setStyleSheet("font-size: 15px;")
+        self.run_table.setMinimumHeight(70)  # header and a row or two, always
+
+        # The pick routine: folds away so the run controls and table keep their room.
+        self.routine_toggle = QPushButton()
+        self.routine_toggle.setCheckable(True)
+        self.routine_toggle.setStyleSheet(
+            "QPushButton { text-align: left; font-size: 15px; font-weight: 700; padding: 4px; }"
+        )
+        self.routine_toggle.setToolTip("Show or hide the angles and timings of the pick")
+        self.routine_area = QScrollArea()
+        self.routine_area.setWidgetResizable(True)
+        self.routine_area.setWidget(self._build_routine_editor())
+        self.routine_toggle.toggled.connect(self._show_routine)
+
+        self._routine_pane = routine = QWidget()
+        routine_layout = QVBoxLayout(routine)
+        routine_layout.setContentsMargins(0, 0, 0, 0)
+        routine_layout.addWidget(self.routine_toggle)
+        routine_layout.addWidget(self.routine_area, 1)
+        # The operator can drag the divider; folded, the routine is one line.
+        self.run_split = QSplitter(Qt.Orientation.Vertical)
+        self.run_split.addWidget(self.run_table)
+        self.run_split.addWidget(routine)
+        self.run_split.setChildrenCollapsible(False)
+        self.run_split.setSizes([70, 400])
 
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.addLayout(run_row)
-        layout.addWidget(self.detect_button)
+        layout.addLayout(action_row)
         layout.addWidget(self.run_summary_label)
-        layout.addWidget(self.run_table, 1)
+        layout.addWidget(self.run_split, 1)
+        self.routine_toggle.setChecked(True)
+        self._show_routine(True)
         return tab
+
+    def _show_routine(self, on: bool) -> None:
+        self.routine_area.setVisible(on)
+        # Folded: the pane shrinks to its title, so the run table gets the room.
+        self._routine_pane.setMaximumHeight(
+            16777215 if on else self.routine_toggle.sizeHint().height()
+        )
+        arrow = "▾" if on else "▸"
+        self.routine_toggle.setText(f"{arrow}  Pick routine: angles, timing, bunch")
+
+    def _build_routine_editor(self) -> QWidget:
+        """One row per move of the detect-and-pick cycle, built from harvest.ROUTINE so
+        it shows exactly what the arm does. Edits apply to the next pick and are saved."""
+        self.routine_boxes: dict[str, QSpinBox | QDoubleSpinBox] = {}
+        self.routine_go_buttons: list[QPushButton] = []
+        self._routine_refs: list[tuple[QLabel, str]] = []
+        steps = QGridLayout()
+        steps.setHorizontalSpacing(8)
+        steps.setVerticalSpacing(2)
+        for c, text in enumerate(("#", "Move", "Motor", "Angle", "")):
+            head = QLabel(text)
+            head.setStyleSheet(f"color: {MUTED}; font-weight: 600;")
+            steps.addWidget(head, 0, c)
+        for r, move in enumerate(ROUTINE, start=1):
+            number = QLabel(move.number + ("." if move.number.isdigit() else ""))
+            number.setStyleSheet("font-weight: 700;")
+            steps.addWidget(number, r, 0)
+            steps.addWidget(QLabel(move.description), r, 1)
+            steps.addWidget(QLabel(MOTOR_NAMES[move.servo]), r, 2)
+            if move.field in self.routine_boxes:
+                # One setting used twice (the last step returns to the start pose):
+                # one box, and this row says which one it follows.
+                ref = QLabel()
+                ref.setStyleSheet(f"color: {MUTED};")
+                self._routine_refs.append((ref, move.field))
+                steps.addWidget(ref, r, 3)
+            else:
+                steps.addWidget(self._routine_box(move.field, "°", SERVO_MAX_DEG, 0), r, 3)
+            go = QPushButton("Go")
+            go.setToolTip(
+                f"Move the {MOTOR_NAMES[move.servo].lower()} to this angle now (it must be "
+                "powered, and the arm not busy)"
+            )
+            go.clicked.connect(
+                lambda _=False, s=move.servo, f=move.field: self.move_to(
+                    s, getattr(self.settings.harvest, f)
+                )
+            )
+            self.routine_go_buttons.append(go)
+            steps.addWidget(go, r, 4)
+        steps.setColumnStretch(1, 1)
+
+        def grid_of(title: str, specs) -> QGroupBox:
+            box = QGroupBox(title)
+            grid = QGridLayout(box)
+            grid.setHorizontalSpacing(8)
+            for i, (field, label, unit, top, decimals) in enumerate(specs):
+                grid.addWidget(QLabel(label), i // 3, (i % 3) * 2)
+                grid.addWidget(
+                    self._routine_box(field, unit, top, decimals), i // 3, (i % 3) * 2 + 1
+                )
+            return box
+
+        timing = grid_of("Timing", TIMING_FIELDS)
+        bunch = grid_of("Bunch (BUNCH button)", BUNCH_FIELDS)
+        self.routine_boxes["bunch_step_deg"].setMinimum(1)
+        self.reset_routine_button = QPushButton("Reset routine to defaults")
+        self.reset_routine_button.setToolTip(
+            "Every pick angle, speed, settle time and bunch setting back to the default. "
+            "Asks first; saved straight away."
+        )
+        self.reset_routine_button.clicked.connect(self.reset_routine)
+        saved = QLabel(f"Changes are saved by themselves to {SETTINGS_PATH}.")
+        saved.setStyleSheet(f"color: {MUTED};")
+        saved.setWordWrap(True)
+        foot = QHBoxLayout()
+        foot.addWidget(saved, 1)
+        foot.addWidget(self.reset_routine_button)
+
+        editor = QWidget()
+        layout = QVBoxLayout(editor)
+        layout.setContentsMargins(4, 2, 4, 4)
+        layout.setSpacing(6)
+        title = QLabel("Moves, in the order the arm does them. An edit applies to the next pick.")
+        title.setStyleSheet(f"color: {MUTED};")
+        layout.addWidget(title)
+        layout.addLayout(steps)
+        layout.addWidget(timing)
+        layout.addWidget(bunch)
+        layout.addLayout(foot)
+        self._refresh_routine()
+        return editor
+
+    def _routine_box(self, field: str, unit: str, top: float, decimals: int) -> QWidget:
+        """A number box for one HarvestSettings field; it cannot hold a value out of range."""
+        if decimals:
+            box = QDoubleSpinBox()
+            box.setDecimals(decimals)
+            box.setSingleStep(0.05 if decimals > 1 else 0.5)
+        else:
+            box = QSpinBox()
+        box.setRange(0, top)
+        box.setSuffix(unit)
+        box.setValue(getattr(self.settings.harvest, field))
+        box.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToNearestValue)
+        box.setMinimumWidth(80)
+        box.valueChanged.connect(lambda v, f=field: self._routine_edited(f, v))
+        self.routine_boxes[field] = box
+        return box
 
     def _build_debug_docks(self) -> None:
         scenes = list(demo.DEMO_SCENES) if self.demo_mode else None
@@ -589,6 +879,7 @@ class MainWindow(QMainWindow):
         self.params_panel.reanalyze_requested.connect(self.reanalyze)
         self.params_panel.save_requested.connect(self.save_settings)
         self.params_panel.reset_requested.connect(self.reset_settings)
+        self.params_panel.forms["Harvest (arm)"].changed.connect(self._harvest_form_edited)
         self.log_panel = LogPanel()
         self.arduino_panel = ArduinoPanel()
         self.arduino_panel.connect_requested.connect(self.connect_arduino)
@@ -944,8 +1235,16 @@ class MainWindow(QMainWindow):
         self.detect(allow_pick=self.tabs.currentWidget() is self.run_tab)
 
     def detect(self, allow_pick: bool = True) -> None:
-        if self.picking:
-            self.log("The arm is still moving: wait for the pick to finish.", "WARN")
+        if self.picking or self._led_testing:
+            # On screen as well as in the log: Space can be pressed with the log hidden.
+            message = (
+                "Detect refused: the LED test is running."
+                if self._led_testing
+                else "Detect refused: the arm is busy (pick, bunch or move). Wait for it, "
+                "or press STOP ARM."
+            )
+            self.warning_label.setText(f"⚠ {message}")
+            self.log(message, "WARN")
             return
         if self.busy or not self._require_camera():
             return
@@ -960,6 +1259,12 @@ class MainWindow(QMainWindow):
 
         def work():
             nonlocal t0
+            if link.connected:
+                # The last spear's verdict must not be showing while this one is measured.
+                try:
+                    link.set_leds("OFF", "OFF")
+                except Exception as exc:  # the LEDs are only a display: still measure
+                    self._log_bridge.message.emit(f"Could not switch the LEDs off: {exc}", "WARN")
             if move:
                 try:
                     clear_view(link, s.harvest)
@@ -1292,9 +1597,30 @@ class MainWindow(QMainWindow):
         """Move one servo to one of its preset positions (Testing tab)."""
         self.move_to(servo, getattr(self.settings.harvest, field))
 
+    def _arm_refusal(self, servo: str | None = None) -> str | None:
+        """Why a manual arm action cannot run now, or None if it can."""
+        if not self.link.connected:
+            return "Connect the Arduino first (Calibration tab)."
+        if self.picking:
+            return "The arm is busy (pick, bunch or move): wait for it, or press STOP ARM."
+        if servo is not None and self.link.servo_angles[servo] is None:
+            return (
+                f"The {MOTOR_NAMES[servo].lower()} is limp: power it on first (Testing tab, "
+                "Power on here) or tick Arm enabled."
+            )
+        return None
+
+    def _refuse(self, what: str, why: str) -> None:
+        """A refused action is said out loud (status bar and log), never silently dropped."""
+        self.log(f"{what} refused: {why}", "WARN")
+
     def power_on(self, servo: str, angle: int) -> None:
         """Power one limp motor holding `angle`, leaving the others alone (Testing tab)."""
-        if self.picking or not self.link.connected or self.link.servo_angles[servo] is not None:
+        why = self._arm_refusal()
+        if why is None and self.link.servo_angles[servo] is not None:
+            why = f"the {MOTOR_NAMES[servo].lower()} is already powered: use Go to move it."
+        if why is not None:
+            self._refuse("Power on", why)
             return
         self.log(f"Powering {servo} at {angle}: it jumps if that is not where it sits.", "WARN")
         self._serial(
@@ -1305,7 +1631,9 @@ class MainWindow(QMainWindow):
 
     def all_motors_off(self) -> None:
         """Let every motor go limp, and switch harvesting off (Testing tab)."""
-        if self.picking or not self.link.connected:
+        why = self._arm_refusal()
+        if why is not None:
+            self._refuse("All motors off", why)
             return
         self.harvest_enabled.blockSignals(True)
         self.harvest_enabled.setChecked(False)
@@ -1319,16 +1647,22 @@ class MainWindow(QMainWindow):
 
     def nudge(self, servo: str, delta: int) -> None:
         """Move one servo `delta` degrees from its last reported angle (Testing tab)."""
-        now = self.link.servo_angles[servo]
-        if now is None:  # limp: power it on first
+        why = self._arm_refusal(servo)
+        if why is not None:
+            self._refuse("Nudge", why)
             return
+        now = self.link.servo_angles[servo]
         target = max(0, min(SERVO_MAX_DEG, now + delta))
-        if target != now:
-            self.move_to(servo, target)
+        if target == now:
+            self.log(f"{MOTOR_NAMES[servo]} is already at {now}°: the limit.", "WARN")
+            return
+        self.move_to(servo, target)
 
     def move_to(self, servo: str, angle: int) -> None:
-        """Move one servo to `angle` at its configured speed (Testing tab)."""
-        if self.picking or not self.link.connected or self.link.servo_angles[servo] is None:
+        """Move one servo to `angle` at its configured speed (Testing tab, routine Go)."""
+        why = self._arm_refusal(servo)
+        if why is not None:
+            self._refuse(f"Move {MOTOR_NAMES[servo].lower()}", why)
             return
         rate = getattr(self.settings.harvest, SERVO_SETTINGS[servo][0])
 
@@ -1340,6 +1674,63 @@ class MainWindow(QMainWindow):
         self._serial(
             lambda: self.link.move_servo(servo, angle, rate), finished, "Arm test", on_fail=finished
         )
+
+    def _bunch_tooltip(self) -> str:
+        hs = self.settings.harvest
+        return (
+            f"Releases the bunch: buncher from {hs.bunch_rest_deg}° to {hs.bunch_open_deg}° "
+            f"in {hs.bunch_step_deg}° steps, holds {hs.bunch_hold_s:g} s, then steps back. "
+            "Needs the buncher powered. STOP ARM (Esc) aborts it."
+        )
+
+    def bunch(self) -> None:
+        """Run the bunch routine on the serial worker. `picking` is held throughout so
+        nothing else moves the arm; STOP ARM aborts the remaining steps."""
+        why = self._arm_refusal("BUNCH")
+        if why is not None:
+            self._refuse("BUNCH", why)
+            return
+        link, hs, stop = self.link, self.settings.harvest, self._arm_stop
+        stop.clear()  # a STOP pressed before this bunch must not abort it
+
+        def work():
+            # Pauses wake early on STOP, so a stop during the hold takes effect at once.
+            return run_bunch(link, hs, sleep=stop.wait, stopped=stop.is_set)
+
+        def done(seconds) -> None:
+            self.picking = False
+            self.log(f"BUNCH finished in {seconds:.1f} s: buncher back at rest.")
+
+        def failed() -> None:
+            self.picking = False
+
+        self.picking = True
+        self.log(
+            f"BUNCH: buncher {hs.bunch_rest_deg}° → {hs.bunch_open_deg}° in "
+            f"{hs.bunch_step_deg}° steps, hold {hs.bunch_hold_s:g} s, then back."
+        )
+        self._serial(work, done, "BUNCH", on_fail=failed)
+
+    def led_test(self) -> None:
+        """Both LEDs through red, green, blue, then off (Testing tab → Tools)."""
+        if not self.link.connected:
+            self._refuse("LED test", "connect the Arduino first (Calibration tab).")
+            return
+        if self.picking or self.busy or self._led_testing:
+            self._refuse("LED test", "a detection, pick or LED test is running: wait for it.")
+            return
+        link, sleep = self.link, self._sleep
+
+        def finished(*_args) -> None:
+            self._led_testing = False
+
+        def done(_result) -> None:
+            finished()
+            self.log("LED test finished: both LEDs off.")
+
+        self._led_testing = True
+        self.log("LED test: both LEDs red, green, blue, then off.")
+        self._serial(lambda: run_led_test(link, sleep), done, "LED test", on_fail=finished)
 
     def connect_arduino_auto(self) -> None:
         """Connect without choosing a port: the saved one, else the first likely Uno."""
@@ -1364,10 +1755,12 @@ class MainWindow(QMainWindow):
 
     def _update_detect_label(self) -> None:
         on = self.harvest_enabled.isChecked()
-        self.detect_button.setText("DETECT + HARVEST  (Space)" if on else "DETECT  (Space)")
+        # "&&": a single "&" would be taken as a keyboard mnemonic and not shown.
+        self.detect_button.setText("DETECT && PICK  (Space)" if on else "DETECT  (Space)")
 
     def stop_arm(self) -> None:
         """Halt the servos where they are. Works while a pick is in progress."""
+        self._arm_stop.set()  # also ends a bunch between its moves
         if not self.link.connected:
             return
         self.log("STOP sent to the arm.", "WARN")
@@ -1424,10 +1817,82 @@ class MainWindow(QMainWindow):
         self.log(f"Settings saved to {SETTINGS_PATH}")
 
     def reset_settings(self) -> None:
-        camera = self.settings.camera
-        self.settings = AppSettings(camera=camera)
+        """Advanced → Parameters → Reset to defaults. The camera and serial settings are
+        kept (the link holds the serial object); every editor is pointed at the new
+        settings, or its edits would go to an object nothing reads any more."""
+        old = self.settings
+        self.settings = AppSettings(camera=old.camera, serial=old.serial)
         self.params_panel.reload(self.settings)
-        self.log("Detection/colour/decision settings reset to defaults (not saved).")
+        self._refresh_routine()
+        self._refresh_presets()
+        self.log("Parameters and pick routine reset to defaults (not saved).")
+
+    # ---------------------------------------------------------------- pick routine
+    def _routine_edited(self, field: str, value: float) -> None:
+        """A routine box changed: the very next pick uses it, and it is saved shortly."""
+        hs = self.settings.harvest  # looked up now: the settings may have been reset
+        setattr(hs, field, type(getattr(hs, field))(value))
+        self.params_panel.forms["Harvest (arm)"].reload(hs)
+        self._refresh_routine_refs()
+        self._refresh_presets()
+        self._save_timer.start()  # restarts: saved once the edits stop
+
+    def _harvest_form_edited(self) -> None:
+        """The Parameters panel's Harvest form changed a value: show it here too."""
+        self._refresh_routine()
+        self._refresh_presets()
+
+    def _refresh_routine(self) -> None:
+        hs = self.settings.harvest
+        for field, box in self.routine_boxes.items():
+            box.blockSignals(True)
+            box.setValue(getattr(hs, field))
+            box.blockSignals(False)
+        self._refresh_routine_refs()
+
+    def _refresh_routine_refs(self) -> None:
+        for label, field in self._routine_refs:
+            label.setText(f"same as start-pose swing ({getattr(self.settings.harvest, field)}°)")
+
+    def _refresh_presets(self) -> None:
+        """Preset buttons show the angle they go to, following live edits."""
+        hs = self.settings.harvest
+        for _servo, _title, moves in JOG_MOVES:
+            for field, text in moves:
+                self.jog_buttons[field].setText(f"{text} {getattr(hs, field)}°")
+        for button in (
+            getattr(self, "bunch_button", None),
+            getattr(self, "test_bunch_button", None),
+        ):
+            if button is not None:
+                button.setToolTip(self._bunch_tooltip())
+
+    def reset_routine(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Reset pick routine",
+            "Put every pick angle, speed, settle time and bunch setting back to its "
+            "default? This is saved straight away.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        hs, defaults = self.settings.harvest, HarvestSettings()
+        for f in fields(HarvestSettings):  # in place: everything holding `hs` sees it
+            setattr(hs, f.name, getattr(defaults, f.name))
+        self.params_panel.forms["Harvest (arm)"].reload(hs)
+        self._refresh_routine()
+        self._refresh_presets()
+        self._autosave()
+        self.log("Pick routine reset to defaults and saved.")
+
+    def _autosave(self) -> None:
+        self._save_timer.stop()
+        try:
+            save_json(SETTINGS_PATH, settings_to_dict(self.settings))
+        except (OSError, StorageError) as exc:
+            self.log(f"Could not save the pick routine: {exc}", "ERROR")
+            return
+        self.log(f"Pick routine saved to {SETTINGS_PATH}")
 
     # ---------------------------------------------------------------- arduino
     def _serial(self, fn, on_done, what: str, quiet: bool = False, on_fail=None) -> None:
@@ -1654,6 +2119,8 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- shutdown
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._save_timer.isActive():  # a routine edit not saved yet
+            self._autosave()
         self.timer.stop()
         self.heartbeat.stop()
         self.stop_run()  # a run left going is still saved as finished

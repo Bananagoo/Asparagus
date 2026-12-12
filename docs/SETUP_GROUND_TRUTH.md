@@ -63,7 +63,8 @@ this wiring.
 The swing and gripper angles below are the pick routine of **2026-12-12**, as reported
 by the team; **not yet re-verified by this software on the robot**. They replace the
 2026-11-26 angles (swing 0 / 98 / 180, gripper 10 / 172). Each angle is its own
-setting (Advanced → Parameters → Harvest (arm)); the setting name is given in brackets.
+setting (Run tab → Pick routine, or Advanced → Parameters → Harvest (arm)); the setting
+name is given in brackets.
 
 ### Motor 1: swing, pin D11
 
@@ -85,15 +86,27 @@ setting (Advanced → Parameters → Harvest (arm)); the setting name is given i
 | 170 | **Start.** Closed; also closed on the spear (`grip_start_deg`, `grip_closed_deg`) |
 | 180 | Fully closed (not used: stalls against a spear; reported 2026-11-26) |
 
-### Motor 3: buncher, pin D10 (added 2026-12-02, not yet tested)
+### Motor 3: buncher, pin D10 (added 2026-12-02)
 
-Same servo model as the other two. Angles are placeholders until tested on the robot
-from the Testing tab; the firmware powers it up at 0.
+Same servo model as the other two. The firmware powers it up at 0. The angle goes **up
+to release** the bunch. The routine below is as reported by the team on **2026-12-12**;
+**not yet verified by this software on the robot**.
 
 | Command | Position |
 | --- | --- |
-| 0 | Rest (placeholder) |
-| 90 | Bunch (placeholder) |
+| 0 | **Rest.** Holds the bunch (`bunch_rest_deg`) |
+| 60 | **Open.** Releases the bunch (`bunch_open_deg`) |
+
+**BUNCH** (Run tab, and the Testing tab's buncher row) runs:
+
+1. From 0 up to 60 in 10° steps (`bunch_step_deg`), pausing 0.2 s after each step
+   (`bunch_step_pause_s`).
+2. Hold at 60 for 3 s (`bunch_hold_s`).
+3. Back down to 0 in the same 10° steps and pauses.
+
+If the step does not divide the range, the last step is shorter and still lands exactly
+on the target. The buncher must be powered; the arm is held busy throughout, and
+**STOP ARM** (Esc) stops it with the remaining steps not sent.
 
 ### Detect and pick (2026-12-12)
 

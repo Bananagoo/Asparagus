@@ -164,10 +164,20 @@ Dependencies (see `pyproject.toml`): `opencv-contrib-python` (OpenCV with ArUco)
    - **Power on here** powers only that motor, holding the angle typed in the box. Type
      the angle the motor is sitting at so it stays still; any other angle makes it jump
      there at full speed.
-   - Once powered, use the presets (Swing: Rest / Wait / At spear / Release; Gripper:
-     Open / Close; Buncher: Rest / Bunch), a typed angle + **Go**, or the ±1° / ±5° /
-     ±10° nudge buttons.
+   - Once powered, use the presets (each shows its angle, e.g. Swing: **Rest 0°** /
+     **Wait 140°** / **At spear 163°** / **Release 50°**; Gripper: **Open 120°** /
+     **Close 170°**; Buncher: **Rest 0°** / **Release bunch 60°**), a typed angle +
+     **Go**, or the ±1° / ±5° / ±10° nudge buttons. The caption over the nudges says
+     which way each motor goes (gripper: ◀ opens / closes ▶; swing: ◀ to rest / to
+     spear ▶; buncher: ◀ back to rest / releases ▶).
+   - **BUNCH** (Buncher row, also on the Run tab) runs the bunch routine: 0° → 60° in
+     10° steps, hold 3 s, then back. **STOP ARM** (or **Esc**) aborts it.
+   - A refused action (motor limp, arm busy) says why in the status bar.
    - **All motors off (limp)** lets every motor go limp again.
+   - **Tools → LED test** lights both LEDs red, green, blue, then switches them off.
+   - Pick angles, speeds, settle times and the bunch settings are edited on the
+     **3 Run** tab under **Pick routine**; each change is used by the next pick and saved
+     by itself.
 5. The offline tests for all of this: `uv run pytest`.
 
 ### Demo walkthrough (5 minutes, no hardware)
